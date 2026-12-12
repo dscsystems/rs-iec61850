@@ -161,10 +161,10 @@ the script sets it to `all`:
 ```sh
 interop/mms-interop.sh                                  # every stack
 MMS_INTEROP_STACKS=dscsystems interop/mms-interop.sh    # one stack
-LIBIEC61850_IMAGE=mms-interop-libiec61850:local interop/mms-interop.sh
+LIBIEC61850_IMAGE=iec61850-interop-libiec61850:local interop/mms-interop.sh
 ```
 
-The images default to the digests mms-interop v0.4.0 published, and the
+The images default to the digests mms-interop v1.8.0 published, and the
 variables that override them are the ones the Go suites use. Containers run
 on the host network, so no ports are mapped. Each test removes its containers
 by name; the script also clears any left behind by an interrupted run.

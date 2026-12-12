@@ -2,6 +2,7 @@
 //! that precedes a negative control response, and the CommandTermination that
 //! concludes an enhanced-security operate.
 
+use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -61,6 +62,8 @@ struct State {
     latest: Option<LastApplError>,
     /// The CommandTerminations awaited.
     waiters: HashMap<TerminationKey, oneshot::Sender<AddCause>>,
+    /// The last control number of each object, shared by all its handles.
+    numbers: HashMap<String, u8>,
 }
 
 /// Tracks the control reports of one association.
@@ -133,22 +136,34 @@ impl ControlReports {
     /// Registers interest in the CommandTermination of the operate of `oper`
     /// (`LD/LN$CO$DO$Oper`) with `ctl_num`. It must be called before the
     /// operate is sent; dropping the returned guard releases the
-    /// registration.
+    /// registration. Returns `None` while an earlier operate with the same
+    /// number is still awaited, which the counter wrapping makes possible.
     pub(crate) fn await_termination(
         self: &Arc<Self>,
         oper: &str,
         ctl_num: u8,
-    ) -> (oneshot::Receiver<AddCause>, TerminationGuard) {
+    ) -> Option<(oneshot::Receiver<AddCause>, TerminationGuard)> {
         let (tx, rx) = oneshot::channel();
         let key = (oper.to_string(), ctl_num);
-        self.state.lock().unwrap().waiters.insert(key.clone(), tx);
-        (
+        match self.state.lock().unwrap().waiters.entry(key.clone()) {
+            Entry::Occupied(_) => return None,
+            Entry::Vacant(slot) => slot.insert(tx),
+        };
+        Some((
             rx,
             TerminationGuard {
                 reports: Arc::clone(self),
                 key,
             },
-        )
+        ))
+    }
+
+    /// Allocates the next control number of `object`.
+    pub(crate) fn next_number(&self, object: &str) -> u8 {
+        let mut state = self.state.lock().unwrap();
+        let number = state.numbers.entry(object.to_string()).or_default();
+        *number = number.wrapping_add(1);
+        *number
     }
 }
 
@@ -217,8 +232,9 @@ mod tests {
     #[tokio::test]
     async fn terminations_resolve_their_own_waiter_only() {
         let cr = Arc::new(ControlReports::default());
-        let (pos, _g1) = cr.await_termination(OBJ, 1);
-        let (neg, _g2) = cr.await_termination(OBJ, 2);
+        let (pos, _g1) = cr.await_termination(OBJ, 1).unwrap();
+        let (neg, _g2) = cr.await_termination(OBJ, 2).unwrap();
+        assert!(cr.await_termination(OBJ, 1).is_none(), "number still awaited");
 
         cr.handle(&report(vec![(VarRef::new("LD", "GGIO1$CO$SPCSO1$Oper"), oper_value(1))]));
         assert_eq!(pos.await.unwrap(), AddCause::NONE, "CommandTermination+");

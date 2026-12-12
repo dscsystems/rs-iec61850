@@ -117,6 +117,52 @@ fn set_st_val(srv: &Server, name: &str, on: bool) {
     });
 }
 
+/// Waits for a buffered block whose client left to read disabled.
+async fn wait_disabled(c: &Client, item: &str) {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while read_rcb(c, item, "RptEna").await.as_bool() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the block is disabled once its client leaves");
+}
+
+/// Enabling reserves a buffered block with ResvTms, so it is kept for the
+/// client across a lost association, and a clean disable gives it up.
+#[tokio::test]
+async fn a_buffered_block_is_reserved_across_a_reconnect() {
+    let srv = server();
+    let (a, watcher) = (connect(&srv).await, connect(&srv).await);
+    let (_rx, _sub) = subscribe(&a, BRCB, TrgOps::DATA_CHANGE, OptFlds::DEFAULT, Duration::ZERO).await;
+    let tms = i64::from(iec61850::client::DEFAULT_RESV_TMS);
+    assert_eq!(read_rcb(&watcher, BRCB, "ResvTms").await.as_i64(), tms);
+
+    a.close().await.unwrap();
+    wait_disabled(&watcher, BRCB).await;
+
+    let b = connect(&srv).await;
+    let (_rx, sub) = subscribe(&b, BRCB, TrgOps::DATA_CHANGE, OptFlds::DEFAULT, Duration::ZERO).await;
+    sub.disable().await.unwrap();
+    let rcb = watcher.get_rcb(rcb_ref(BRCB)).await.unwrap();
+    assert_eq!(rcb.resv_tms, 0, "the disable released the reservation");
+    assert!(rcb.owner.iter().all(|o| *o == 0), "owner {:?}", rcb.owner);
+}
+
+/// Purging drops the events still waiting in a buffer-time window, too.
+#[tokio::test]
+async fn a_purge_drops_the_open_buffer_time_window() {
+    let srv = server();
+    let c = connect(&srv).await;
+    write_rcb(&c, BRCB, "TrgOps", TrgOps::DATA_CHANGE.value()).await.unwrap();
+    write_rcb(&c, BRCB, "BufTm", Value::uint32(200)).await.unwrap();
+    set_st_val(&srv, "Ind1", true);
+    write_rcb(&c, BRCB, "PurgeBuf", Value::boolean(true)).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let (mut rx, _sub) = subscribe(&c, BRCB, TrgOps::DATA_CHANGE, OptFlds::DEFAULT, Duration::ZERO).await;
+    no_report(&mut rx, Duration::from_millis(400)).await;
+}
+
 /// The first client to write a block reserves it; nobody else may
 /// reconfigure, enable or interrogate it until the owner leaves.
 #[tokio::test]

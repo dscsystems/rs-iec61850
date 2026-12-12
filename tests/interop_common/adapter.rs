@@ -20,29 +20,29 @@ pub struct Stack {
     pub name: &'static str,
     /// The variable that overrides the image, as the Go suites name it.
     pub image_env: &'static str,
-    /// The image the pinned mms-interop release published (v0.4.0).
+    /// The image the pinned mms-interop release published (v1.8.0).
     pub image: &'static str,
 }
 
 pub const LIBIEC61850: Stack = Stack {
     name: "libiec61850",
     image_env: "LIBIEC61850_IMAGE",
-    image: "ghcr.io/otfabric/mms-interop-libiec61850@sha256:966e17e37e7fb5c22b825443ce79565d51067705c8f8485fd63d4001b4bd31ff",
+    image: "ghcr.io/otfabric/iec61850-interop-libiec61850@sha256:fb5dc14a00efbd4c60ca36bd05d01e5d03356bd28086a373db2036d7cd20f89a",
 };
 pub const IEC61850BEAN: Stack = Stack {
     name: "iec61850bean",
     image_env: "IEC61850BEAN_IMAGE",
-    image: "ghcr.io/otfabric/mms-interop-iec61850bean@sha256:ab2cda6a77ea054a04a736fdf1c36c5c8f50c766aa41cf5818bd11f3fadfac7d",
+    image: "ghcr.io/otfabric/iec61850-interop-iec61850bean@sha256:22fcce19d8ae823f1f9e4b8d3a302c417b92a34853a396a0e687ab86d464c5ec",
 };
 pub const DSCSYSTEMS: Stack = Stack {
     name: "dscsystems",
     image_env: "DSCSYSTEMS_IMAGE",
-    image: "ghcr.io/otfabric/mms-interop-dscsystems@sha256:899e4d96605a921647e7c079db0b0a7f69c05d0582830b81607bc1a152a8d60a",
+    image: "ghcr.io/otfabric/iec61850-interop-dscsystems@sha256:43daf555581c71f779962d97974d7f4233d9fa783dd3f50c1735109a60c02b34",
 };
 pub const IEC61850_RUST: Stack = Stack {
     name: "iec61850-rust",
     image_env: "IEC61850RUST_IMAGE",
-    image: "ghcr.io/otfabric/mms-interop-iec61850-rust@sha256:c46c83c6d7eaa9800bbe48fb6ca9d25a4e9338d0bfc6f31fbba7813d89e4445d",
+    image: "ghcr.io/otfabric/iec61850-interop-iec61850-rust@sha256:df948d1172b403c10e72246c7518904fff5b164ca4c6efdc3b63358c800c0480",
 };
 
 impl Stack {

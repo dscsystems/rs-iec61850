@@ -1,8 +1,9 @@
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use crate::mms::{self, HandlerId, InformationReport, VarRef, Value};
+use crate::mms::{self, DataAccessError, HandlerId, InformationReport, VarRef, Value};
 use crate::model::{self, Fc, ObjectReference, OptFlds, ReasonCode, TrgOps};
 
 use super::{Client, Error, Result};
@@ -34,10 +35,34 @@ pub struct Rcb {
     /// after a disconnect.
     pub resync_entry_id: Option<Vec<u8>>,
 
+    /// A buffered block's reservation time in seconds (IEC 61850-7-2 Ed2):
+    /// how long the server keeps the block, and the reports it buffers, for
+    /// this client's address after the association is lost. `-1` as read
+    /// means the configuration reserves the block. Before enabling a buffered
+    /// block, [`Client::enable_reporting`] writes this value, or
+    /// [`DEFAULT_RESV_TMS`] when it is zero. A negative value is not written,
+    /// nor is `ResvTms` on a block where [`Client::get_rcb`] could not read
+    /// it: servers without `ResvTms` (Ed1) are enabled without a reservation.
+    pub resv_tms: i16,
+
+    /// The address of the client holding the block (four octets for IPv4,
+    /// sixteen for IPv6), as [`Client::get_rcb`] read it. Empty when the
+    /// block is free or the server does not report it.
+    pub owner: Vec<u8>,
+
+    /// Set when `get_rcb` could read `ResvTms`. Only then is it written: an
+    /// Ed1 server has none, and may answer the write with an error that would
+    /// fail the whole enable.
+    has_resv_tms: bool,
+
     domain: String,
     /// `LN$RP$name`.
     item: String,
 }
+
+/// The reservation time, in seconds, [`Client::enable_reporting`] writes to a
+/// buffered block whose [`Rcb::resv_tms`] is zero.
+pub const DEFAULT_RESV_TMS: i16 = 60;
 
 impl Rcb {
     /// Returns the RptID the block's reports carry: its RptID attribute, or
@@ -94,6 +119,7 @@ pub struct ReportSubscription {
     handler: HandlerId,
     domain: String,
     item: String,
+    buffered: bool,
     closed: AtomicBool,
     disable_state: tokio::sync::Mutex<DisableState>,
 }
@@ -105,8 +131,12 @@ struct DisableState {
 }
 
 impl ReportSubscription {
-    /// Stops local report delivery and writes RptEna and, for URCBs, Resv
-    /// false. A subsequent call retries any write that did not succeed.
+    /// Stops local report delivery, writes RptEna false and releases the
+    /// reservation [`Client::enable_reporting`] took (Resv false, or ResvTms 0
+    /// so the server does not keep a buffered block for this client). The
+    /// release is sent only once the block is off, as a server refuses it
+    /// while enabled. A subsequent call retries any write that did not
+    /// succeed.
     pub async fn disable(&self) -> Result<()> {
         let mut state = self.disable_state.lock().await;
         if !self.closed.swap(true, Ordering::SeqCst) {
@@ -114,20 +144,23 @@ impl ReportSubscription {
         }
         let mut result = Ok(());
         if !state.disabled {
-            result = self.write_false("RptEna").await;
+            result = self.write("RptEna", Value::boolean(false)).await;
             state.disabled = result.is_ok();
         }
-        if !state.released {
-            let release = self.write_false("Resv").await;
-            state.released = release.is_ok();
-            result = result.and(release);
+        if state.disabled && !state.released {
+            result = if self.buffered {
+                self.write("ResvTms", Value::int16(0)).await
+            } else {
+                self.write("Resv", Value::boolean(false)).await
+            };
+            state.released = result.is_ok();
         }
         result
     }
 
-    async fn write_false(&self, attr: &str) -> Result<()> {
+    async fn write(&self, attr: &str, value: Value) -> Result<()> {
         let item = format!("{}${attr}", self.item);
-        match self.conn.write(&self.domain, &[&item], &[Value::boolean(false)]).await?.as_slice() {
+        match self.conn.write(&self.domain, &[&item], &[value]).await?.as_slice() {
             [Ok(())] => Ok(()),
             [Err(code)] => Err(Error::client(format!("RCB write {attr}: {code}"))),
             _ => Err(Error::client(format!("RCB write {attr}: invalid result count"))),
@@ -162,25 +195,54 @@ impl Client {
             ..Default::default()
         };
 
-        rcb.rpt_id = self.read_rcb_attr(&rcb, "RptID").await?.text();
-        if let Ok(v) = self.read_rcb_attr(&rcb, "DatSet").await {
-            rcb.data_set = v.text();
+        // All attributes are read in one request: a block costs one round
+        // trip, and an attribute the server lacks (ResvTms and Owner on Ed1)
+        // comes back as a per-item access error. A server that refuses the
+        // multi-item read, or answers it with the wrong number of results, is
+        // read one attribute at a time instead.
+        let mut attrs = vec![
+            "RptID", "DatSet", "ConfRev", "OptFlds", "TrgOps", "IntgPd", "BufTm", "Owner",
+        ];
+        if rcb.buffered {
+            attrs.push("ResvTms");
         }
-        if let Ok(v) = self.read_rcb_attr(&rcb, "ConfRev").await {
-            rcb.conf_rev = v.as_u32();
-        }
-        if let Ok(v) = self.read_rcb_attr(&rcb, "OptFlds").await {
-            rcb.opt_flds = OptFlds::from_value(&v);
-        }
-        if let Ok(v) = self.read_rcb_attr(&rcb, "TrgOps").await {
-            rcb.trg_ops = TrgOps::from_value(&v);
-        }
-        if let Ok(v) = self.read_rcb_attr(&rcb, "BufTm").await {
-            rcb.buf_tm = v.as_u32();
-        }
-        if let Ok(v) = self.read_rcb_attr(&rcb, "IntgPd").await {
-            rcb.intg_pd = Duration::from_millis(v.as_u64());
-        }
+        let items: Vec<String> = attrs.iter().map(|a| format!("{}${a}", rcb.item)).collect();
+        let items: Vec<&str> = items.iter().map(String::as_str).collect();
+        let all: HashMap<&str, Value> = match self.mms().read(&rcb.domain, &items).await {
+            Ok(vals) if vals.len() == attrs.len() => attrs.into_iter().zip(vals).collect(),
+            _ => HashMap::new(),
+        };
+        let read = async |attr: &str| match all.get(attr) {
+            Some(v) => match v.as_access_error() {
+                Some(code) => Err(Error::from(code)),
+                None => Ok(v.clone()),
+            },
+            None => self.read_rcb_attr(&rcb, attr).await,
+        };
+
+        let rpt_id = read("RptID").await?.text();
+        let data_set = read("DatSet").await.map(|v| v.text()).unwrap_or_default();
+        let conf_rev = read("ConfRev").await.map(|v| v.as_u32()).unwrap_or_default();
+        let opt_flds = read("OptFlds").await.map(|v| OptFlds::from_value(&v)).unwrap_or_default();
+        let trg_ops = read("TrgOps").await.map(|v| TrgOps::from_value(&v)).unwrap_or_default();
+        let buf_tm = read("BufTm").await.map(|v| v.as_u32()).unwrap_or_default();
+        let intg_pd = read("IntgPd").await.map(|v| v.as_u64()).unwrap_or_default();
+        let resv_tms = match rcb.buffered {
+            true => read("ResvTms").await.ok().map(|v| v.as_i64() as i16),
+            false => None,
+        };
+        let owner = read("Owner").await.map(|v| v.bytes().to_vec()).unwrap_or_default();
+
+        rcb.rpt_id = rpt_id;
+        rcb.data_set = data_set;
+        rcb.conf_rev = conf_rev;
+        rcb.opt_flds = opt_flds;
+        rcb.trg_ops = trg_ops;
+        rcb.buf_tm = buf_tm;
+        rcb.intg_pd = Duration::from_millis(intg_pd);
+        rcb.has_resv_tms = resv_tms.is_some();
+        rcb.resv_tms = resv_tms.unwrap_or_default();
+        rcb.owner = owner;
         Ok(rcb)
     }
 
@@ -197,12 +259,61 @@ impl Client {
     }
 
     async fn write_rcb(&self, rcb: &Rcb, attr: &str, v: Value) -> Result<()> {
+        self.try_write_rcb(rcb, attr, v)
+            .await?
+            .map_err(|code| Error::client(format!("RCB write {attr}: {code}")))
+    }
+
+    /// Writes one attribute, keeping the server's refusal apart from a failed
+    /// exchange.
+    async fn try_write_rcb(
+        &self,
+        rcb: &Rcb,
+        attr: &str,
+        v: Value,
+    ) -> Result<std::result::Result<(), DataAccessError>> {
         let item = format!("{}${attr}", rcb.item);
         let results = self.mms().write(&rcb.domain, &[&item], &[v]).await?;
-        match results.into_iter().next() {
-            Some(Err(code)) => Err(Error::client(format!("RCB write {attr}: {code}"))),
-            _ => Ok(()),
+        Ok(results.into_iter().next().unwrap_or(Ok(())))
+    }
+
+    /// Reserves the block, returning whether there is a reservation to give
+    /// up later.
+    async fn reserve_rcb(&self, rcb: &Rcb) -> Result<bool> {
+        if !rcb.buffered {
+            self.write_rcb(rcb, "Resv", Value::boolean(true)).await?;
+            return Ok(true);
         }
+        let tms = match rcb.resv_tms {
+            t if t < 0 || !rcb.has_resv_tms => return Ok(false),
+            0 => DEFAULT_RESV_TMS,
+            t => t,
+        };
+        match self.try_write_rcb(rcb, "ResvTms", Value::int16(tms)).await? {
+            Ok(()) => Ok(true),
+            // No writable ResvTms: one the configuration fixes. Report
+            // without a reservation. The type errors are for iec61850-rust,
+            // which serves ResvTms as an integer and then refuses one.
+            Err(
+                DataAccessError::TypeInconsistent
+                | DataAccessError::TypeUnsupported
+                | DataAccessError::ObjectNonExistent
+                | DataAccessError::ObjectUndefined
+                | DataAccessError::InvalidAddress
+                | DataAccessError::ObjectAccessUnsupported
+                | DataAccessError::ObjectAccessDenied,
+            ) => Ok(false),
+            Err(code) => Err(Error::client(format!("RCB write ResvTms: {code}"))),
+        }
+    }
+
+    /// Gives up the reservation after a failed enable, as best it can.
+    async fn release_rcb(&self, rcb: &Rcb) {
+        let _ = if rcb.buffered {
+            self.write_rcb(rcb, "ResvTms", Value::int16(0)).await
+        } else {
+            self.write_rcb(rcb, "Resv", Value::boolean(false)).await
+        };
     }
 
     /// Configures and enables the report control block, then delivers decoded
@@ -234,11 +345,10 @@ impl Client {
         // entries just carry no reference.
         let members = self.dataset_members_for_rcb(rcb).await.unwrap_or_default();
 
-        // Reserve an unbuffered block before configuring it, so another
-        // client cannot take it between the writes.
-        if !rcb.buffered {
-            self.write_rcb(rcb, "Resv", Value::boolean(true)).await?;
-        }
+        // Reserve the block before configuring it, so another client cannot
+        // take it between the writes, or (for a buffered one) during a short
+        // reconnect.
+        let reserved = self.reserve_rcb(rcb).await?;
         let result = async {
         self.write_rcb(rcb, "BufTm", Value::uint32(rcb.buf_tm)).await?;
         if rcb.opt_flds != OptFlds::default() {
@@ -282,8 +392,9 @@ impl Client {
             handler,
             domain: rcb.domain.clone(),
             item: rcb.item.clone(),
+            buffered: rcb.buffered,
             closed: AtomicBool::new(false),
-            disable_state: tokio::sync::Mutex::new(DisableState { disabled: false, released: rcb.buffered }),
+            disable_state: tokio::sync::Mutex::new(DisableState { disabled: false, released: !reserved }),
         };
 
         if let Err(e) = self.write_rcb(rcb, "RptEna", Value::boolean(true)).await {
@@ -293,8 +404,8 @@ impl Client {
         }
         Ok(sub)
         }.await;
-        if result.is_err() && !rcb.buffered {
-            let _ = self.write_rcb(rcb, "Resv", Value::boolean(false)).await;
+        if result.is_err() && reserved {
+            self.release_rcb(rcb).await;
         }
         result
     }
@@ -312,13 +423,13 @@ impl Client {
                 ds = v.text();
             }
         }
-        // DatSet is "LD/LN$Name"; the domain is the block's own.
-        let Some((_, list)) = ds.split_once('/') else {
+        // DatSet is "LD/LN$Name", and may name another logical device.
+        let Some((domain, list)) = ds.split_once('/') else {
             return Err(Error::client(format!("RCB dataset reference {ds:?}")));
         };
         Ok(self
             .mms()
-            .get_named_variable_list_attributes(&rcb.domain, list)
+            .get_named_variable_list_attributes(domain, list)
             .await?)
     }
 }

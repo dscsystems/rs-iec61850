@@ -94,7 +94,7 @@ server.listen_and_serve("0.0.0.0:102").await?;
 | Binary | What it does |
 |---|---|
 | `ied-server` | Serves an SCL model with simulated live data, controls and optional file services |
-| `ied-client` | Browse, read, write, control, subscribe, and the `test` conformance sweep |
+| `ied-client` | Scan, browse, read, write, control, subscribe, list and fetch files, and the `test` conformance sweep |
 | `goose-sniff` | Prints every GOOSE message on an interface, with sequence anomalies |
 | `iedx` | Terminal UI: the whole client in one screen, behind the `tui` feature |
 

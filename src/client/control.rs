@@ -335,11 +335,23 @@ impl ControlObject<'_> {
         // (IEC 61850-7-2); the interest is registered before the operate so
         // the termination cannot arrive unobserved.
         let model = opts.model.unwrap_or(self.model);
-        let term = model.is_enhanced().then(|| {
-            self.client
-                .ctl
-                .await_termination(&format!("{}/{item}", self.domain), num)
-        });
+        let term = if model.is_enhanced() {
+            let oper = format!("{}/{item}", self.domain);
+            let Some(term) = self.client.ctl.await_termination(&oper, num) else {
+                self.end_sequence();
+                return Err(ControlError::with_source(
+                    Stage::Operate,
+                    AddCause::UNKNOWN,
+                    std::io::Error::other(format!(
+                        "still awaiting termination of {oper} with ctlNum {num}"
+                    )),
+                )
+                .into());
+            };
+            Some(term)
+        } else {
+            None
+        };
 
         let result = self.client.mms().write(&self.domain, &[&item], &[oper]).await;
         self.end_sequence();
@@ -461,7 +473,10 @@ impl ControlObject<'_> {
     fn begin_sequence(&self) -> u8 {
         let mut seq = self.sequence.lock().unwrap();
         if !seq.in_sequence {
-            seq.ctl_num = seq.ctl_num.wrapping_add(1);
+            seq.ctl_num = self
+                .client
+                .ctl
+                .next_number(&format!("{}/{}", self.domain, self.object));
             seq.in_sequence = true;
         }
         seq.ctl_num

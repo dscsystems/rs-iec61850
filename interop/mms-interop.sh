@@ -5,13 +5,13 @@
 # fixture in testdata/mms-interop/.
 #
 # Needs Docker. The images are pulled on first use; they default to the
-# digests mms-interop v0.4.0 published.
+# digests mms-interop v1.8.0 published.
 #
 # Environment:
 #   MMS_INTEROP_STACKS   stacks to run, comma-separated (default all)
 #   LIBIEC61850_IMAGE, IEC61850BEAN_IMAGE, DSCSYSTEMS_IMAGE,
 #   IEC61850RUST_IMAGE   override an image, e.g. a local build
-#                        (mms-interop-libiec61850:local from its make build)
+#                        (iec61850-interop-libiec61850:local from its make build)
 #
 # Extra arguments go to the test binary, e.g. a filter:
 #   interop/mms-interop.sh dscsystems::

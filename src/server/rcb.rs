@@ -127,6 +127,13 @@ impl RcbRuntime {
     }
 
     pub fn purge(&mut self) {
+        // A disabled BRCB still collects events: drop the open BufTm window
+        // too, including a timer already waiting for the model lock.
+        self.pending = None;
+        if let Some(t) = self.pending_timer.take() {
+            t.abort();
+        }
+        self.pending_gen += 1;
         self.buffer.clear();
         self.next = 0;
         self.buf_overflow = false;

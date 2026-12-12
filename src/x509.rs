@@ -277,6 +277,61 @@ fn common_name(name: &[u8]) -> Result<Option<String>> {
     Ok(None)
 }
 
+/// A DER Name as an RFC 2253 string, such as `CN=client,O=Utility`: the
+/// form Go prints. An attribute without a short name appears as its OID, and
+/// a value that is not text is shown as it decodes.
+pub fn name_string(name: &[u8]) -> Option<String> {
+    let content = Decoder::new(name).expect(TAG_SEQUENCE).ok()?;
+    let mut d = Decoder::new(content);
+    let mut rdns = Vec::new();
+    while d.more() {
+        let mut rd = Decoder::new(d.expect(TAG_SET).ok()?);
+        let mut attributes = Vec::new();
+        while rd.more() {
+            let mut ad = Decoder::new(rd.expect(TAG_SEQUENCE).ok()?);
+            let oid = decode_oid(ad.expect(TAG_OID).ok()?).ok()?;
+            let (_, value) = ad.read_tlv().ok()?;
+            let key = match oid.arcs() {
+                [2, 5, 4, 3] => "CN".to_owned(),
+                [2, 5, 4, 5] => "SERIALNUMBER".to_owned(),
+                [2, 5, 4, 6] => "C".to_owned(),
+                [2, 5, 4, 7] => "L".to_owned(),
+                [2, 5, 4, 8] => "ST".to_owned(),
+                [2, 5, 4, 9] => "STREET".to_owned(),
+                [2, 5, 4, 10] => "O".to_owned(),
+                [2, 5, 4, 11] => "OU".to_owned(),
+                [2, 5, 4, 17] => "POSTALCODE".to_owned(),
+                arcs => arcs.iter().map(ToString::to_string).collect::<Vec<_>>().join("."),
+            };
+            let value = String::from_utf8_lossy(value);
+            let last = value.chars().count().saturating_sub(1);
+            let mut escaped = String::new();
+            for (i, c) in value.chars().enumerate() {
+                if matches!(c, ',' | '+' | '"' | '\\' | '<' | '>' | ';')
+                    || (i == 0 && matches!(c, ' ' | '#'))
+                    || (i == last && c == ' ')
+                {
+                    escaped.push('\\');
+                }
+                escaped.push(c);
+            }
+            attributes.push(format!("{key}={escaped}"));
+        }
+        rdns.push(attributes.join("+"));
+    }
+    rdns.reverse();
+    Some(rdns.join(","))
+}
+
+/// A serial number's content octets in hex, without leading zeros.
+pub fn serial_hex(serial: &[u8]) -> String {
+    let hex: String = serial.iter().map(|b| format!("{b:02x}")).collect();
+    match hex.trim_start_matches('0') {
+        "" => "0".to_owned(),
+        trimmed => trimmed.to_owned(),
+    }
+}
+
 /// Decodes a SubjectPublicKeyInfo, given either with its outer SEQUENCE or as
 /// the content of it (as a webpki trust anchor holds it).
 pub fn parse_spki(b: &[u8]) -> Result<PublicKey> {

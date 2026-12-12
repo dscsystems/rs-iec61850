@@ -285,6 +285,15 @@ impl ReportManager {
             }
             return;
         }
+        // ResvTms 0 from the client a released BRCB is still kept for gives
+        // the reservation up: the block is free at once. It does not take the
+        // block again, as any other write would.
+        if attr == "ResvTms" && v.as_i64() == 0 && st.owner.is_none() {
+            st.stop_resv_timer();
+            st.resv_ip = None;
+            sync_resv(model, rs, &st);
+            return;
+        }
         // Writing a block reserves it for the writer (IEC 61850-7-2 implicit
         // reservation), so a second client cannot reconfigure or take it.
         if st.owner.is_none() {
@@ -381,6 +390,8 @@ impl ReportManager {
         self.flush_pending(model, conns, rs, st);
         st.enabled = false;
         st.conn = None;
+        // A block disabled because its association ended reads disabled too.
+        set_attr(model, rs, "RptEna", Value::boolean(false));
         st.stop_integrity();
         // A buffered block keeps buffering for whoever enables it next; the
         // reservation of an unbuffered block lasts until released.

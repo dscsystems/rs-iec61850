@@ -2,7 +2,7 @@ use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use tokio::time::Instant;
 
@@ -36,13 +36,7 @@ impl Connection {
         let session = inner.security_events.as_ref().map(|_| {
             (
                 NEXT_SESSION.fetch_add(1, Relaxed),
-                PeerInfo {
-                    remote_addr: peer,
-                    local_addr,
-                    connected_at: SystemTime::now(),
-                    tls: None,
-                    acse: None,
-                },
+                PeerInfo::new(peer, local_addr),
             )
         });
         let cx = Self {
@@ -87,16 +81,26 @@ impl Connection {
 
     #[cfg(feature = "tls")]
     pub fn tls(&mut self, tls: &rustls::ServerConnection) {
-        use sha2::{Digest, Sha256};
         if let Some((_, peer)) = &mut self.session {
+            let der = tls.peer_certificates().and_then(|c| c.first());
+            let cert = der.and_then(|c| crate::x509::parse(c.as_ref()).ok());
             peer.tls = Some(crate::secevent::TlsPeer {
                 version: tls.protocol_version().map(u16::from),
                 cipher_suite: tls.negotiated_cipher_suite().map(|s| u16::from(s.suite())),
                 server_name: tls.server_name().map(str::to_owned),
-                fingerprint_sha256: tls
-                    .peer_certificates()
-                    .and_then(|c| c.first())
-                    .map(|c| format!("{:x}", Sha256::digest(c.as_ref()))),
+                subject: cert
+                    .as_ref()
+                    .and_then(|c| crate::x509::name_string(&c.subject)),
+                issuer: cert
+                    .as_ref()
+                    .and_then(|c| crate::x509::name_string(&c.issuer)),
+                serial: cert.as_ref().map(|c| crate::x509::serial_hex(&c.serial)),
+                not_after: cert
+                    .as_ref()
+                    .map(|c| crate::time_util::from_unix(c.not_after, 0)),
+                fingerprint_sha256: der.map(|c| crate::secevent::fingerprint(c.as_ref())),
+                // The handshake fails on a certificate that does not verify.
+                verified: der.is_some(),
             });
         }
     }

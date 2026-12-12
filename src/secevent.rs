@@ -1,4 +1,9 @@
-//! Structured security observations from the MMS server.
+//! Structured security observations: the event channel of the Go library's
+//! `secevent` package.
+//!
+//! The MMS server reports its connection, TLS and association lifecycle. An
+//! application reports its own observations (a control it refused, a GOOSE
+//! anomaly) on the same [`Dispatcher`], with any [`Kind`] of the catalogue.
 //!
 //! The dispatcher uses a bounded queue and a separate worker. A slow or
 //! panicking sink cannot block an association task.
@@ -12,59 +17,100 @@ use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::{json, Value};
 
+/// How grave an event is, in the order of RFC 5424 severities.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Severity {
+    Info,
+    Notice,
+    Warning,
+    Alert,
+    Critical,
+}
+
+impl Severity {
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Info => "info",
+            Self::Notice => "notice",
+            Self::Warning => "warning",
+            Self::Alert => "alert",
+            Self::Critical => "critical",
+        }
+    }
+}
+
 macro_rules! kinds {
-    ($($variant:ident => $code:literal, $category:literal, $severity:literal;)*) => {
-        /// Stable event codes, shared with the Go MMS server.
+    ($($variant:ident => $code:literal, $category:literal, $severity:ident, $technique:literal, $always:literal;)*) => {
+        /// Stable event codes, shared with the Go library. A kind is never
+        /// renamed or removed.
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
         #[non_exhaustive]
         pub enum Kind { $($variant,)* }
 
         impl Kind {
-            const ALL: &'static [Kind] = &[$(Self::$variant,)*];
+            /// Every kind of the catalogue.
+            pub const ALL: &'static [Kind] = &[$(Self::$variant,)*];
             pub fn code(self) -> &'static str {
                 match self { $(Self::$variant => $code,)* }
             }
             pub fn category(self) -> &'static str {
                 match self { $(Self::$variant => $category,)* }
             }
+            /// The kind's severity.
+            pub fn level(self) -> Severity {
+                match self { $(Self::$variant => Severity::$severity,)* }
+            }
+            /// The name of [`Kind::level`].
             pub fn severity(self) -> &'static str {
-                match self { $(Self::$variant => $severity,)* }
+                self.level().code()
+            }
+            /// The MITRE ATT&CK for ICS technique, a routing hint only.
+            pub fn technique(self) -> Option<&'static str> {
+                let technique: &'static str = match self { $(Self::$variant => $technique,)* };
+                (!technique.is_empty()).then_some(technique)
+            }
+            /// The IEC 62351-14 event identifier. None is mapped to the
+            /// standard, so these are the Go library's extension
+            /// identifiers, the same for both implementations.
+            pub fn std62351(self) -> &'static str {
+                match self { $(Self::$variant => concat!("x-go-iec61850.", $code),)* }
+            }
+            /// Whether every occurrence is delivered, never aggregated.
+            pub fn always(self) -> bool {
+                match self { $(Self::$variant => $always,)* }
             }
         }
     };
 }
 
-kinds! {
-    ConnAccepted => "conn.accepted", "connection", "info";
-    ConnRejectedLimit => "conn.rejected_limit", "connection", "warning";
-    ConnNoData => "conn.no_data", "connection", "notice";
-    ConnNeverAssociated => "conn.never_associated", "connection", "warning";
-    ConnIdleTimeout => "conn.idle_timeout", "connection", "notice";
-    ConnClosed => "conn.closed", "connection", "info";
-    ConnAcceptError => "conn.accept_error", "resource", "critical";
-    TlsHandshakeFailed => "tls.handshake_failed", "tls", "warning";
-    TlsHandshakeTimeout => "tls.handshake_timeout", "tls", "warning";
-    AssocEstablished => "assoc.established", "association", "info";
-    AssocSetupFailed => "assoc.setup_failed", "association", "warning";
-    AssocAbortedByPeer => "assoc.aborted_by_peer", "association", "notice";
-    DosSlowFrame => "dos.slow_frame", "resource", "warning";
-    EventsDropped => "meta.events_dropped", "meta", "warning";
-    SinkPanic => "meta.sink_panic", "meta", "warning";
-}
+include!("secevent_kinds.rs");
 
+/// What was done about what was observed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
+    /// Reported, nothing else done.
     Observed,
+    /// The PDU or frame was dropped.
+    Ignored,
+    /// The request was refused with a protocol answer.
     Rejected,
+    /// Refused because of a rate limit.
+    Throttled,
+    /// The connection or association was ended.
     Disconnected,
+    /// Refused by an access policy before any exchange.
+    Blocked,
 }
 
 impl Action {
     pub fn code(self) -> &'static str {
         match self {
             Self::Observed => "observed",
+            Self::Ignored => "ignored",
             Self::Rejected => "rejected",
+            Self::Throttled => "throttled",
             Self::Disconnected => "disconnected",
+            Self::Blocked => "blocked",
         }
     }
 }
@@ -74,7 +120,15 @@ pub struct TlsPeer {
     pub version: Option<u16>,
     pub cipher_suite: Option<u16>,
     pub server_name: Option<String>,
+    /// The subject of the certificate the peer presented (RFC 2253).
+    pub subject: Option<String>,
+    pub issuer: Option<String>,
+    /// The serial number in lower-case hex.
+    pub serial: Option<String>,
+    pub not_after: Option<SystemTime>,
     pub fingerprint_sha256: Option<String>,
+    /// Whether the certificate was verified.
+    pub verified: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -90,11 +144,101 @@ pub struct AcsePeer {
 
 #[derive(Debug, Clone)]
 pub struct PeerInfo {
+    /// `"tcp"` or `"udp"`.
+    pub network: &'static str,
     pub remote_addr: Option<SocketAddr>,
     pub local_addr: Option<SocketAddr>,
+    /// The peer's MAC address, when the application knows it.
+    pub mac: Option<[u8; 6]>,
+    /// Where `mac` came from: `"neighbor"`, `"gateway"`, `"static"`,
+    /// `"custom"` or `"frame"`.
+    pub mac_source: Option<&'static str>,
+    pub on_link: bool,
+    pub interface: Option<String>,
     pub connected_at: SystemTime,
     pub tls: Option<TlsPeer>,
     pub acse: Option<AcsePeer>,
+}
+
+impl PeerInfo {
+    /// A TCP peer connected now, with nothing else known about it.
+    pub fn new(remote_addr: Option<SocketAddr>, local_addr: Option<SocketAddr>) -> Self {
+        Self {
+            network: "tcp",
+            remote_addr,
+            local_addr,
+            mac: None,
+            mac_source: None,
+            on_link: false,
+            interface: None,
+            connected_at: SystemTime::now(),
+            tls: None,
+            acse: None,
+        }
+    }
+}
+
+impl PeerInfo {
+    /// Null members are left for [`Event::json`] to drop.
+    fn json(&self) -> Value {
+        let mut value = json!({
+            "network": self.network,
+            "mac": self.mac.map(mac_string),
+            "mac_source": self.mac_source,
+            "on_link": self.on_link.then_some(true),
+            "interface": self.interface,
+            "remote": self.remote_addr.map(|a| a.to_string()),
+            "local": self.local_addr.map(|a| a.to_string()),
+            "connected_at": crate::time_util::format_system_time(self.connected_at),
+        });
+        if let Some(t) = &self.tls {
+            value["tls"] = json!({
+                "version": t.version,
+                "cipher_suite": t.cipher_suite,
+                "server_name": t.server_name,
+                "subject": t.subject,
+                "issuer": t.issuer,
+                "serial": t.serial,
+                "not_after": t.not_after.map(crate::time_util::format_system_time),
+                "sha256": t.fingerprint_sha256,
+                "verified": t.verified,
+            });
+        }
+        if let Some(a) = &self.acse {
+            value["acse"] = json!({
+                "calling_ap_title": a.calling.ap_title.as_ref().map(ToString::to_string),
+                "calling_ae_qualifier": a.calling.ae_qualifier,
+                "called_ap_title": a.called.ap_title.as_ref().map(ToString::to_string),
+                "called_ae_qualifier": a.called.ae_qualifier,
+                "password_presented": a.password_presented,
+                "aprofile_subject": a.a_profile_common_name,
+                "aprofile_sha256": a.a_profile_sha256,
+                "e2e": a.e2e_association_id.is_some().then_some(true),
+                "e2e_peer_ae": a.e2e_peer_ae,
+                "e2e_asso_id": a.e2e_association_id,
+            });
+        }
+        value
+    }
+}
+
+/// A GOOSE or SV stream.
+#[derive(Debug, Clone, Default)]
+pub struct StreamInfo {
+    /// `"goose"` or `"sv"`.
+    pub kind: &'static str,
+    pub app_id: u16,
+    pub src_mac: Option<[u8; 6]>,
+    pub dst_mac: Option<[u8; 6]>,
+    /// The VLAN identifier and priority of a tagged frame.
+    pub vlan: Option<(u16, u8)>,
+    /// goCbRef or svID.
+    pub control_ref: String,
+    pub data_set: String,
+    pub go_id: String,
+    pub simulation: bool,
+    /// `"l2"`, or the R-session sender's address.
+    pub via: String,
 }
 
 #[derive(Debug, Clone)]
@@ -120,6 +264,38 @@ pub struct Event {
     pub error: Option<String>,
     pub count: u64,
     pub first_seen: Option<SystemTime>,
+    /// Overrides the kind's severity.
+    pub severity: Option<Severity>,
+    /// `"server"`, `"client"`, `"publisher"`, `"subscriber"`,
+    /// `"keyserver"` or `"member"`.
+    pub role: &'static str,
+    pub stream: Option<StreamInfo>,
+    /// The local address or interface name.
+    pub local: Option<String>,
+    // Protocol context, set by whoever reports the event.
+    /// The MMS confirmed service tag.
+    pub service: Option<u32>,
+    pub invoke_id: Option<u32>,
+    /// An ACSI reference, or an MMS domain/item.
+    pub object_ref: Option<String>,
+    pub fc: Option<String>,
+    /// The MMS DataAccessError.
+    pub access_error: Option<i32>,
+    /// The IEC 61850-7-2 AddCause of a control.
+    pub add_cause: Option<i32>,
+    pub ctl_num: Option<u8>,
+    /// The orCat and orIdent the client claimed. The dispatcher keeps at
+    /// most 64 octets of the identifier.
+    pub origin: Option<(i32, String)>,
+    pub test: Option<bool>,
+    pub st_num: Option<u32>,
+    pub sq_num: Option<u32>,
+    pub smp_cnt: Option<u16>,
+    pub conf_rev: Option<u32>,
+    /// A human-readable value, bounded by the reporter.
+    pub value: Option<String>,
+    /// The offending PDU or frame, truncated to [`Options::max_raw`].
+    pub raw: Vec<u8>,
 }
 
 impl Event {
@@ -137,7 +313,31 @@ impl Event {
             error: None,
             count: 1,
             first_seen: None,
+            severity: None,
+            role: "server",
+            stream: None,
+            local: None,
+            service: None,
+            invoke_id: None,
+            object_ref: None,
+            fc: None,
+            access_error: None,
+            add_cause: None,
+            ctl_num: None,
+            origin: None,
+            test: None,
+            st_num: None,
+            sq_num: None,
+            smp_cnt: None,
+            conf_rev: None,
+            value: None,
+            raw: Vec::new(),
         }
+    }
+
+    /// The event's severity: its own, else its kind's.
+    pub fn level(&self) -> Severity {
+        self.severity.unwrap_or_else(|| self.kind.level())
     }
 
     /// Encodes the event for structured logging, using the Go event field
@@ -147,48 +347,63 @@ impl Event {
             "time": crate::time_util::format_system_time(self.time),
             "kind": self.kind.code(),
             "category": self.kind.category(),
-            "severity": self.kind.severity(),
+            "severity": self.level().code(),
             "action": self.action.code(),
             "protocol": self.protocol,
-            "role": "server",
+            "role": self.role,
+            "local": self.local,
+            "service": self.service,
+            "invoke_id": self.invoke_id,
+            "ref": self.object_ref,
+            "fc": self.fc,
+            "access_error": self.access_error,
+            "add_cause": self.add_cause,
+            "ctl_num": self.ctl_num,
+            "or_cat": self.origin.as_ref().map(|o| o.0),
+            "or_ident": self.origin.as_ref().map(|o| o.1.as_str()),
+            "test": self.test,
+            "st_num": self.st_num,
+            "sq_num": self.sq_num,
+            "smp_cnt": self.smp_cnt,
+            "conf_rev": self.conf_rev,
+            "value": self.value,
+            "raw": (!self.raw.is_empty()).then(|| hex(&self.raw)),
+            "technique": self.kind.technique(),
+            "iec62351_14": self.kind.std62351(),
             "session": self.session_id,
             "stage": self.stage,
             "detail": self.detail,
             "error": self.error,
             "count": self.count,
             "first_seen": self.first_seen.map(crate::time_util::format_system_time),
-            "session_summary": self.summary.as_ref().map(|s| json!({
+        });
+        if let Some(s) = &self.summary {
+            value["session_summary"] = json!({
                 "reason": s.reason,
                 "duration_ms": u64::try_from(s.duration.as_millis()).unwrap_or(u64::MAX),
                 "requests": s.requests,
                 "octets_in": s.octets_in,
                 "octets_out": s.octets_out,
-            })),
-            "peer": self.peer.as_ref().map(|p| json!({
-                "network": "tcp",
-                "remote": p.remote_addr.map(|a| a.to_string()),
-                "local": p.local_addr.map(|a| a.to_string()),
-                "connected_at": crate::time_util::format_system_time(p.connected_at),
-                "tls": p.tls.as_ref().map(|t| json!({
-                    "version": t.version,
-                    "cipher_suite": t.cipher_suite,
-                    "server_name": t.server_name,
-                    "sha256": t.fingerprint_sha256,
-                })),
-                "acse": p.acse.as_ref().map(|a| json!({
-                    "calling_ap_title": a.calling.ap_title.as_ref().map(ToString::to_string),
-                    "calling_ae_qualifier": a.calling.ae_qualifier,
-                    "called_ap_title": a.called.ap_title.as_ref().map(ToString::to_string),
-                    "called_ae_qualifier": a.called.ae_qualifier,
-                    "password_presented": a.password_presented,
-                    "aprofile_subject": a.a_profile_common_name,
-                    "aprofile_sha256": a.a_profile_sha256,
-                    "e2e": a.e2e_association_id.is_some().then_some(true),
-                    "e2e_peer_ae": a.e2e_peer_ae,
-                    "e2e_asso_id": a.e2e_association_id,
-                })),
-            })),
-        });
+            });
+        }
+        if let Some(p) = &self.peer {
+            value["peer"] = p.json();
+        }
+        if let Some(s) = &self.stream {
+            value["stream"] = json!({
+                "kind": s.kind,
+                "appid": s.app_id,
+                "src_mac": s.src_mac.map(mac_string),
+                "dst_mac": s.dst_mac.map(mac_string),
+                "vlan_id": s.vlan.map(|v| v.0),
+                "vlan_priority": s.vlan.map(|v| v.1),
+                "control_ref": (!s.control_ref.is_empty()).then_some(&s.control_ref),
+                "dat_set": (!s.data_set.is_empty()).then_some(&s.data_set),
+                "go_id": (!s.go_id.is_empty()).then_some(&s.go_id),
+                "simulation": s.simulation.then_some(true),
+                "via": (!s.via.is_empty()).then_some(&s.via),
+            });
+        }
         fn omit_nulls(value: &mut Value) {
             if let Value::Object(fields) = value {
                 fields.retain(|_, value| !value.is_null());
@@ -214,6 +429,75 @@ pub fn json_lines(writer: impl Write + Send + 'static) -> Sink {
     })
 }
 
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn mac_string(mac: [u8; 6]) -> String {
+    mac.map(|b| format!("{b:02x}")).join(":")
+}
+
+/// The SHA-256 of a DER certificate, in lower-case hex.
+pub fn fingerprint(der: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    hex(&Sha256::digest(der))
+}
+
+/// Delivers every event to each of `sinks` in turn.
+pub fn multi_sink(sinks: Vec<Sink>) -> Sink {
+    Arc::new(move |event: Event| {
+        for sink in &sinks {
+            sink(event.clone());
+        }
+    })
+}
+
+/// Passes on the events of at least severity `min` and, when `categories`
+/// is not empty, of one of them.
+pub fn filter_sink(min: Severity, sink: Sink, categories: &[&'static str]) -> Sink {
+    let categories = categories.to_vec();
+    Arc::new(move |event: Event| {
+        if event.level() >= min
+            && (categories.is_empty() || categories.contains(&event.kind.category()))
+        {
+            sink(event);
+        }
+    })
+}
+
+/// Sends events to a channel without blocking, returning the sink and a
+/// count of the events that did not fit.
+pub fn channel_sink(channel: mpsc::SyncSender<Event>) -> (Sink, Arc<AtomicU64>) {
+    let dropped = Arc::new(AtomicU64::new(0));
+    let count = dropped.clone();
+    let sink: Sink = Arc::new(move |event| {
+        if channel.try_send(event).is_err() {
+            count.fetch_add(1, Relaxed);
+        }
+    });
+    (sink, dropped)
+}
+
+/// Logs each event through `tracing`, target `iec61850::security`: alert and
+/// critical as errors, warning as a warning, the rest as information. The
+/// event field is its JSON form.
+pub fn tracing_sink() -> Sink {
+    Arc::new(|event: Event| {
+        let (kind, json) = (event.kind.code(), event.json());
+        match event.level() {
+            Severity::Critical | Severity::Alert => {
+                tracing::error!(target: "iec61850::security", event = %json, "cyber: {kind}");
+            }
+            Severity::Warning => {
+                tracing::warn!(target: "iec61850::security", event = %json, "cyber: {kind}");
+            }
+            Severity::Notice | Severity::Info => {
+                tracing::info!(target: "iec61850::security", event = %json, "cyber: {kind}");
+            }
+        }
+    })
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Stats {
     pub reported: u64,
@@ -234,6 +518,8 @@ pub struct Options {
     pub aggregate_window: Duration,
     /// Maximum number of distinct events tracked for aggregation.
     pub max_aggregate_keys: usize,
+    /// Octets of [`Event::raw`] kept. Zero keeps none.
+    pub max_raw: usize,
 }
 
 impl Default for Options {
@@ -242,11 +528,12 @@ impl Default for Options {
             queue_size: 1024,
             aggregate_window: Duration::from_secs(1),
             max_aggregate_keys: 4096,
+            max_raw: 64,
         }
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct Counters {
     by_kind: [AtomicU64; Kind::ALL.len()],
     delivered: AtomicU64,
@@ -255,12 +542,26 @@ struct Counters {
     sink_panics: AtomicU64,
 }
 
+// `Default` is not implemented for arrays this long.
+impl Default for Counters {
+    fn default() -> Self {
+        Self {
+            by_kind: std::array::from_fn(|_| AtomicU64::new(0)),
+            delivered: AtomicU64::new(0),
+            aggregated: AtomicU64::new(0),
+            dropped: AtomicU64::new(0),
+            sink_panics: AtomicU64::new(0),
+        }
+    }
+}
+
 /// A bounded FIFO that can be shared across servers. Dropping its last
 /// handle closes the queue and the worker drains any pending events.
 #[derive(Debug, Clone)]
 pub struct Dispatcher {
     tx: mpsc::SyncSender<Event>,
     counters: Arc<Counters>,
+    max_raw: usize,
 }
 
 impl Dispatcher {
@@ -291,11 +592,23 @@ impl Dispatcher {
                 }
                 .run(rx);
             })?;
-        Ok(Self { tx, counters })
+        Ok(Self {
+            tx,
+            counters,
+            max_raw: options.max_raw,
+        })
     }
 
     /// Queues an event without waiting. Returns false if it was dropped.
-    pub fn report(&self, event: Event) -> bool {
+    pub fn report(&self, mut event: Event) -> bool {
+        event.raw.truncate(self.max_raw);
+        if let Some((_, ident)) = &mut event.origin {
+            let mut end = ident.len().min(64);
+            while !ident.is_char_boundary(end) {
+                end -= 1;
+            }
+            ident.truncate(end);
+        }
         self.counters.by_kind[event.kind as usize].fetch_add(1, Relaxed);
         if self.tx.try_send(event).is_err() {
             self.counters.dropped.fetch_add(1, Relaxed);
@@ -324,12 +637,38 @@ impl Dispatcher {
     }
 }
 
-#[derive(Clone, Copy, Hash, PartialEq, Eq)]
+#[derive(Clone, Hash, PartialEq, Eq)]
 struct Key {
     kind: Kind,
     session: Option<u64>,
+    /// The peer, for an event outside any session.
     peer: Option<IpAddr>,
     stage: Option<&'static str>,
+    object_ref: Option<String>,
+    service: Option<u32>,
+    stream: Option<(String, u16, Option<[u8; 6]>)>,
+}
+
+impl Key {
+    fn of(event: &Event) -> Self {
+        Self {
+            kind: event.kind,
+            session: event.session_id,
+            peer: event
+                .peer
+                .as_ref()
+                .filter(|_| event.session_id.is_none())
+                .and_then(|p| p.remote_addr)
+                .map(|a| a.ip()),
+            stage: event.stage,
+            object_ref: event.object_ref.clone(),
+            service: event.service,
+            stream: event
+                .stream
+                .as_ref()
+                .map(|s| (s.control_ref.clone(), s.app_id, s.src_mac)),
+        }
+    }
 }
 
 struct Aggregate {
@@ -369,20 +708,11 @@ impl Worker {
     }
 
     fn handle(&mut self, mut event: Event, now: Instant) {
-        if self.options.aggregate_window.is_zero() {
+        if self.options.aggregate_window.is_zero() || event.kind.always() || event.count > 1 {
             self.deliver(event);
             return;
         }
-        let key = Key {
-            kind: event.kind,
-            session: event.session_id,
-            peer: event
-                .peer
-                .as_ref()
-                .and_then(|p| p.remote_addr)
-                .map(|a| a.ip()),
-            stage: event.stage,
-        };
+        let key = Key::of(&event);
         if let Some(entry) = self.seen.get_mut(&key) {
             if now < entry.until {
                 event.count += entry.repeats.as_ref().map_or(0, |e| e.count);
