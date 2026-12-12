@@ -233,6 +233,17 @@ async fn a_write_returns_a_result_for_each_item() {
     assert_eq!(results[1], Err(DataAccessError::ObjectAccessDenied));
 }
 
+/// The server above always answers a write with two results, so any other
+/// number of items cannot be matched up and must not pass as written.
+#[tokio::test]
+async fn a_write_response_must_answer_every_item() {
+    let (conn, _server) = connected().await;
+    for items in [&["A"][..], &["A", "B", "C"][..]] {
+        let values = vec![Value::boolean(true); items.len()];
+        assert!(conn.write("simpleIOGenericIO", items, &values).await.is_err());
+    }
+}
+
 #[tokio::test]
 async fn a_service_failure_surfaces_as_a_typed_error() {
     let (client, _server) = connected().await;

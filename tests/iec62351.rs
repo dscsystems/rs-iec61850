@@ -720,6 +720,11 @@ async fn server_security_events_record_tls_parameters_and_handshake_failure() {
     assert!(tls.cipher_suite.is_some());
     use sha2::{Digest, Sha256};
     assert_eq!(tls.fingerprint_sha256, Some(format!("{:x}", Sha256::digest(client_id.chain[0].as_ref()))));
+    assert!(tls.verified);
+    assert!(tls.subject.as_deref().unwrap().contains("CN=scada"), "{:?}", tls.subject);
+    assert!(tls.issuer.as_deref().unwrap().contains("CN=tls-events"), "{:?}", tls.issuer);
+    assert!(tls.serial.is_some());
+    assert!(tls.not_after.unwrap() > std::time::SystemTime::now());
 
     server.close().await.unwrap();
     task.await.unwrap();

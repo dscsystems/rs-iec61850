@@ -151,7 +151,7 @@ pub struct ServerConn {
     local_close: AtomicBool,
     writer: Arc<AsyncMutex<FramingWriter>>,
     reader: AsyncMutex<Option<FramingReader>>,
-    unconf_tx: mpsc::Sender<Vec<u8>>,
+    unconf_tx: mpsc::Sender<Outbound>,
     pump: Mutex<Option<tokio::task::JoinHandle<()>>>,
     /// The ACSE authentication value presented by the client.
     pub password: Option<String>,
@@ -209,6 +209,15 @@ struct Held {
     /// What must follow it (a CommandTermination, the reports a write
     /// provokes).
     after: Vec<Vec<u8>>,
+    /// Hands `after` to the writer, which holds its place in the queue.
+    release: Option<oneshot::Sender<Vec<Vec<u8>>>>,
+}
+
+/// An outbound report: one live PDU, or the place in the queue reserved for
+/// those held until a confirmed response is sent.
+enum Outbound {
+    Pdu(Vec<u8>),
+    Held(oneshot::Receiver<Vec<Vec<u8>>>),
 }
 
 /// Performs the server-side association handshake over an already-accepted
@@ -437,11 +446,23 @@ pub(super) fn established(mut reader: FramingReader, writer: FramingWriter, peer
 
 async fn pump_unconfirmed(
     writer: Arc<AsyncMutex<FramingWriter>>,
-    mut rx: mpsc::Receiver<Vec<u8>>,
+    mut rx: mpsc::Receiver<Outbound>,
 ) {
-    while let Some(pdu) = rx.recv().await {
-        if writer.lock().await.send_mms(&pdu).await.is_err() {
-            return;
+    while let Some(report) = rx.recv().await {
+        let pdus = match report {
+            Outbound::Pdu(pdu) => vec![pdu],
+            // Wait outside the writer lock so the response can go first. A
+            // request that failed drops its end and leaves nothing to send.
+            Outbound::Held(held) => held.await.unwrap_or_default(),
+        };
+        for pdu in pdus {
+            let mut writer = writer.lock().await;
+            if writer.send_mms(&pdu).await.is_err() {
+                // A client that cannot take a report is gone as far as the
+                // stream is concerned: end the association.
+                let _ = writer.shutdown().await;
+                return;
+            }
         }
     }
 }
@@ -557,12 +578,13 @@ impl ServerConn {
         let invoke_id = req.invoke_id;
         self.held.lock().unwrap().in_request = true;
         let result = handler.handle(req, self).await;
-        let (before, after) = {
+        let (before, after, release) = {
             let mut held = self.held.lock().unwrap();
             held.in_request = false;
             (
                 std::mem::take(&mut held.before),
                 std::mem::take(&mut held.after),
+                held.release.take(),
             )
         };
         for pdu in &before {
@@ -572,9 +594,11 @@ impl ServerConn {
             Ok(resp) => self.send_response(invoke_id, resp).await?,
             Err(e) => self.send(&encode_error_pdu(invoke_id, &e)).await?,
         }
-        // Queued behind the response, in order with any earlier reports.
-        for pdu in after {
-            let _ = self.unconf_tx.try_send(pdu);
+        // The whole replay goes behind the response, in the place it took in
+        // the queue: after any earlier reports and ahead of any later ones,
+        // however many it holds.
+        if let Some(release) = release {
+            let _ = release.send(after);
         }
         Ok(())
     }
@@ -712,19 +736,33 @@ impl ServerConn {
         }
     }
 
-    /// Holds `pdu` for the request in progress, handing it back when there is
-    /// none. `first` selects the list sent ahead of the response.
-    fn hold(&self, pdu: Vec<u8>, first: bool) -> Option<Vec<u8>> {
+    /// Queues `pdu`, or holds it for the request in progress. `first` selects
+    /// the list sent ahead of the response.
+    fn queue_report(&self, pdu: Vec<u8>, first: bool) -> Result<()> {
         let mut held = self.held.lock().unwrap();
         if !held.in_request {
-            return Some(pdu);
+            return self.enqueue(Outbound::Pdu(pdu));
         }
         if first {
             held.before.push(pdu);
-        } else {
-            held.after.push(pdu);
+            return Ok(());
         }
-        None
+        // Take one place in the queue before accepting the first held PDU:
+        // saturation is reported to the caller, and later live reports stay
+        // behind the replay.
+        if held.release.is_none() {
+            let (release, wait) = oneshot::channel();
+            self.enqueue(Outbound::Held(wait))?;
+            held.release = Some(release);
+        }
+        held.after.push(pdu);
+        Ok(())
+    }
+
+    fn enqueue(&self, report: Outbound) -> Result<()> {
+        self.unconf_tx
+            .try_send(report)
+            .map_err(|_| Error::ReportQueueFull)
     }
 
     /// Queues an unconfirmed PDU (an information report) for asynchronous
@@ -742,14 +780,7 @@ impl ServerConn {
     /// the write's response. Reports from other activity are delayed only by
     /// the time the request takes.
     pub fn send_unconfirmed(&self, service: Element) -> Result<()> {
-        let pdu = cons(TAG_UNCONFIRMED, [service]).encode();
-        match self.hold(pdu, false) {
-            None => Ok(()),
-            Some(pdu) => self
-                .unconf_tx
-                .try_send(pdu)
-                .map_err(|_| Error::ReportQueueFull),
-        }
+        self.queue_report(cons(TAG_UNCONFIRMED, [service]).encode(), false)
     }
 
     /// [`send_unconfirmed`](ServerConn::send_unconfirmed) for a PDU that must
@@ -757,14 +788,7 @@ impl ServerConn {
     /// precedes the negative response to the control it explains
     /// (IEC 61850-8-1). Outside a request it behaves as `send_unconfirmed`.
     pub fn send_unconfirmed_first(&self, service: Element) -> Result<()> {
-        let pdu = cons(TAG_UNCONFIRMED, [service]).encode();
-        match self.hold(pdu, true) {
-            None => Ok(()),
-            Some(pdu) => self
-                .unconf_tx
-                .try_send(pdu)
-                .map_err(|_| Error::ReportQueueFull),
-        }
+        self.queue_report(cons(TAG_UNCONFIRMED, [service]).encode(), true)
     }
 
     async fn send(&self, pdu: &[u8]) -> Result<()> {
@@ -1076,6 +1100,28 @@ mod tests {
     /// it, or answers with an oversized response.
     struct OrderingHandler;
 
+    const SVC_FLOOD: u32 = 98;
+    const FLOOD: usize = 2 * UNCONFIRMED_QUEUE_DEPTH;
+
+    /// A replay longer than the report queue still arrives whole, in order,
+    /// after the response.
+    #[tokio::test]
+    async fn a_replay_longer_than_the_queue_is_not_truncated() {
+        let (mut rx, mut tx) = raw_client(65000).await;
+        tx.send_mms(&confirmed_request(1, SVC_FLOOD)).await.unwrap();
+        let pdu = rx.recv_mms().await.unwrap();
+        assert_eq!(Decoder::new(&pdu).read_tlv().unwrap().0, TAG_CONFIRMED_RESPONSE);
+        for i in 0..FLOOD {
+            let pdu = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv_mms())
+                .await
+                .expect("every report arrives")
+                .unwrap();
+            let (_, content) = Decoder::new(&pdu).read_tlv().unwrap();
+            let (_, body) = Decoder::new(content).read_tlv().unwrap();
+            assert_eq!(body, i.to_string().as_bytes());
+        }
+    }
+
     impl Handler for OrderingHandler {
         async fn handle(&self, req: Request, conn: &ServerConn) -> Result<Element> {
             if req.service == SVC_IDENTIFY {
@@ -1084,6 +1130,12 @@ mod tests {
                     context_constructed(SVC_IDENTIFY),
                     [prim(context_primitive(0), vec![b'x'; 4000])],
                 ));
+            }
+            if req.service == SVC_FLOOD {
+                for i in 0..FLOOD {
+                    conn.send_unconfirmed(prim(context_primitive(1), i.to_string().into_bytes()))?;
+                }
+                return Ok(cons(context_constructed(SVC_WRITE), []));
             }
             conn.send_unconfirmed(prim(context_primitive(1), b"after".to_vec()))?;
             conn.send_unconfirmed_first(prim(context_primitive(1), b"before".to_vec()))?;

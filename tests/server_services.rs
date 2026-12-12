@@ -234,7 +234,12 @@ async fn data_set_deletion_rules() {
     .unwrap();
     let err = c.delete_data_set(format!("{LD}/LLN0.Dyn2")).await.unwrap_err();
     assert!(not_deleted(err), "deleting a data set a report uses");
-    assert!(c.delete_data_set(format!("{LD}/LLN0.Nope")).await.is_err());
+    // Only lists that exist count as matched.
+    let err = c.delete_data_set(format!("{LD}/LLN0.Nope")).await.unwrap_err();
+    assert!(
+        matches!(err, iec61850::client::Error::Mms(mms::Error::Access(mms::DataAccessError::ObjectNonExistent))),
+        "deleting a data set that does not exist: {err:?}"
+    );
 }
 
 /// Status runs alongside other requests on one association.

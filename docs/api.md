@@ -251,6 +251,16 @@ A buffered block resumes gap-free after a disconnect: set
 enabling. If the server has discarded that point, it flushes the whole buffer
 and sets `buf_ovfl` so you know entries were lost.
 
+`enable_reporting` reserves the block before configuring it. It writes `Resv`
+on a URCB. On a BRCB it writes `ResvTms` (`rcb.resv_tms` seconds, or
+`client::DEFAULT_RESV_TMS` when that is 0), so an Ed2 server keeps the block
+and its buffer for this client's address through a short reconnect. A
+negative `resv_tms` skips that write. `ResvTms` is written only where
+`get_rcb` could read it, so a server without it (Ed1) is enabled without a
+reservation, as is one that refuses the write. `disable` releases the
+reservation (`Resv` false or `ResvTms` 0). `get_rcb` reads a block's
+attributes, `ResvTms` and `Owner` included, in one request.
+
 Each subscription filters on its own `RptID` (`Rcb::report_id`: the block's
 reference when its `RptID` is empty, as the server substitutes it). A report
 carries no other identification, so blocks configured with the same `RptID`,
@@ -608,7 +618,29 @@ every queued observation separately. A dispatcher can be shared across
 servers. When its last handle is dropped, the worker drains pending events.
 Event records include the session identifier, setup stage, and peer
 addresses and identities when available. The closing summary includes
-confirmed requests and TPKT octets in both directions.
+confirmed requests and TPKT octets in both directions, and a TLS peer's
+certificate subject, issuer, serial, expiry and SHA-256.
+
+`secevent::Kind` is the Go library's whole catalogue (`Kind::ALL`): each kind
+has a code, category, `Severity`, MITRE ATT&CK for ICS hint and IEC 62351-14
+extension identifier, the same in both libraries, so one SIEM rule matches
+either. The server emits only the lifecycle kinds. An application reports the
+others on the same dispatcher, filling in whatever context applies:
+
+```rust
+let mut event = secevent::Event::new(
+    secevent::Kind::CmdStaleTime, secevent::Action::Rejected,
+);
+event.object_ref = Some("LD/LLN0.SPCSO1".into());
+event.ctl_num = Some(7);
+events.report(event);
+```
+
+Sinks compose: `json_lines`, `tracing_sink`, `channel_sink` (never blocks,
+counts what did not fit), `filter_sink` (minimum severity and categories) and
+`multi_sink`. Repeats of one kind for the same session, stage, object and
+stream are aggregated; kinds with `Kind::always` never are. `Options::max_raw`
+bounds the offending frame an event carries (64 octets).
 
 The ten-second default setup deadline covers both TLS and MMS association
 negotiation. Once associated, a TPKT has 30 seconds from its first octet to

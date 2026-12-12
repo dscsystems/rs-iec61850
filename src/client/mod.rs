@@ -35,7 +35,7 @@ pub use controlreports::LastApplError;
 pub use dataset::{DataSet, DataSetEntry};
 pub use directory::{AcsiClass, DirectoryEntry};
 pub use file::FileReader;
-pub use report::{Rcb, Report, ReportEntry, ReportSubscription};
+pub use report::{Rcb, Report, ReportEntry, ReportSubscription, DEFAULT_RESV_TMS};
 pub use settinggroup::SettingGroups;
 pub use svcb::{PhyComAddr, Svcb};
 

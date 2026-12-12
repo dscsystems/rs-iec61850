@@ -375,13 +375,24 @@ impl Conn {
         let mut results = Vec::new();
         let mut inner = Decoder::new(content);
         while inner.more() {
+            if results.len() == items.len() {
+                return Err(Error::protocol("more write results than requested items"));
+            }
             let (tag, c) = inner.read_tlv()?;
             if tag == context_primitive(0) {
-                let code = asn1::decode_uint(c).unwrap_or(0) as u8;
-                results.push(Err(DataAccessError::from_code(code)));
-            } else {
+                // Every DataAccessError code fits in one INTEGER octet.
+                match c {
+                    [code @ 0..=11] => results.push(Err(DataAccessError::from_code(*code))),
+                    _ => return Err(Error::protocol("invalid DataAccessError in a write result")),
+                }
+            } else if tag == context_primitive(1) && c.is_empty() {
                 results.push(Ok(()));
+            } else {
+                return Err(Error::protocol("unexpected element in a write response"));
             }
+        }
+        if results.len() != items.len() {
+            return Err(Error::protocol("fewer write results than requested items"));
         }
         Ok(results)
     }

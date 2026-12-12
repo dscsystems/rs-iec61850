@@ -1,7 +1,7 @@
 # Go implementation comparison
 
-Reference: the local `go-iec61850` checkout at `a9329db` (10 November 2026).
-This is a feature-level comparison, not a claim of IEC conformance or a
+Reference: the local `go-iec61850` checkout at `77ff5c7` (v0.9.1, 12 December
+2026). This is a feature-level comparison, not a claim of IEC conformance or a
 complete public-symbol equivalence audit. Rust's existing ACSI, process-bus,
 SCL and group-security implementations already cover most of the Go library.
 
@@ -127,10 +127,55 @@ The feature `e2e-pki` adds the `init`, `issue`, `csr` and `show` commands
 for Annex G test credentials and CA signing requests. See the
 [E2E guide](e2e.md#creating-credentials).
 
+## Follow-up against Go `46298e8`
+
+Brought over from Go's `1a8c9c8` and `278dc6a` (11 and 12 December 2026):
+
+- `enable_reporting` reserves a buffered block with `ResvTms` and `disable`
+  releases it; `get_rcb` reads `ResvTms` and `Owner`. The server frees a kept
+  block on `ResvTms` 0 from its owner, and `RptEna` reads false once the
+  owner's association ends.
+- Reports held behind a confirmed response keep their place in the queue, so
+  a replay longer than the queue arrives whole and ahead of later reports.
+  `PurgeBuf` also drops the open `BufTm` window.
+- Write responses must answer every item with a valid result.
+- Control numbers are shared by all handles of one object, and an operate is
+  refused while a termination with the same number is still awaited.
+- Report entries are labelled from the dataset's own logical device, and
+  deleting a dataset that does not exist no longer counts it as matched.
+- A client releases its E2E association identifier when the transport drops.
+
+From `2288a09` (v0.9.1): `get_rcb` reads a block in one request, falling back
+to one read per attribute, and `ResvTms` is written only on a block where it
+could be read, as Ed1 servers have none.
+
+One deliberate difference: Rust also reports without a reservation when the
+`ResvTms` write fails with `type-inconsistent` or `type-unsupported`. The
+mms-interop `iec61850-rust` server serves `ResvTms` as an integer and then
+refuses one, so Go v0.9.1 cannot enable its buffered block.
+
+The mms-interop suite now pins the v1.8.0 adapter images, as Go's does.
+
+## Security events and terminal tools
+
+`secevent` now has Go's whole kind catalogue (generated from `kinds.go` into
+`src/secevent_kinds.rs`), severities, actions, event context and stream
+fields, JSON field names (with `technique`, `iec62351_14` and the peer
+certificate), and the multi, filter, channel and logging sinks. As in Go,
+the server emits only the lifecycle kinds. Differences in the API:
+
+- An application reports on the `Dispatcher` directly; there is no
+  per-connection `Reporter` that fills in the peer and session.
+- Kinds are a closed enum, so an application cannot define its own.
+- `Policy` is `Dispatcher` plus `Options`. Its `AuditControl` and
+  `RawDecrypted` have no effect in Go yet, and Rust has no equivalent.
+
+`ied-client` has Go's `scan`, `files`, typed control values and `--timeout`.
+Its `test` sweep and the `iedx` key bindings cover the same features.
+
 ## Remaining Go features
 
-**Full parity has not been reached.** These reference features require
-separate implementation and independent validation:
+**Full parity has not been reached.**
 
 1. **IEC 62351-4 native-mode TLS and OpenSSL engines:** Go's
    `Options.NativeMode` restricts TLS to 1.2 with session resumption and
@@ -138,12 +183,9 @@ separate implementation and independent validation:
    rustls implements neither RSA key transport nor CBC, so Rust has no
    native mode. Go's optional OpenSSL engines add DHE and legacy static-DH
    suites. The Rust TLS profile neither enables nor advertises these.
-2. **Security event API:** Go's complete kind catalogue and generic sink
-   adapter API have a wider scope than Rust's implemented MMS lifecycle
-   events. The Go roadmap for other subsystems is still in progress.
-3. A complete symbol-by-symbol comparison of the terminal tools and optional
-   configuration helpers. The library's asynchronous API intentionally uses
-   Rust futures rather than mirroring Go callback signatures.
+2. A symbol-by-symbol comparison of the library's optional configuration
+   helpers has not been done. The asynchronous API intentionally uses Rust
+   futures rather than mirroring Go callback signatures.
 
 Report segmentation and non-Linux Ethernet capture backends remain absent
 from both implementations and are not Go parity gaps.

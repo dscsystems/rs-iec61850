@@ -870,6 +870,12 @@ async fn read_loop(mut reader: FramingReader, shared: Arc<Shared>) {
         match received {
             Ok(pdu) => dispatch(&pdu, &shared),
             Err(e) => {
+                // A dropped transport skips the signed release exchange:
+                // release the E2E association identifier here.
+                #[cfg(feature = "e2e")]
+                if let Some(security) = &reader.security {
+                    security.association.lock().unwrap().close();
+                }
                 shared.fail_all(e);
                 return;
             }

@@ -4,7 +4,7 @@ use std::time::Duration;
 use iec61850::client::{Client, Options as ClientOptions};
 use iec61850::model::Fc;
 use iec61850::scl;
-use iec61850::secevent::{Action, Dispatcher, Event, Kind};
+use iec61850::secevent::{channel_sink, filter_sink, Action, Dispatcher, Event, Kind, Severity};
 use iec61850::server::{Options, Server};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -174,4 +174,65 @@ async fn a_trickled_tpkt_and_an_idle_association_report_distinct_reasons() {
     drop(client);
     server.close().await.unwrap();
     running.await.unwrap();
+}
+
+#[test]
+fn the_catalogue_matches_the_go_classification() {
+    let mut codes = std::collections::HashSet::new();
+    for &kind in Kind::ALL {
+        assert!(codes.insert(kind.code()), "{} twice", kind.code());
+        assert_eq!(kind.std62351(), format!("x-go-iec61850.{}", kind.code()));
+    }
+    assert_eq!(Kind::SinkPanic.level(), Severity::Critical);
+    assert_eq!(Kind::GooseDuplicate.code(), "goose.duplicate");
+    assert_eq!(Kind::GooseDuplicate.category(), "process-bus");
+    assert_eq!(Kind::GooseDuplicate.technique(), Some("T0856"));
+    assert!(Kind::CtrlModeChange.always());
+}
+
+#[test]
+fn a_reported_event_carries_its_protocol_context() {
+    let (tx, rx) = std::sync::mpsc::sync_channel(4);
+    let (sink, dropped) = channel_sink(tx);
+    let dispatcher = Dispatcher::new(4, filter_sink(Severity::Warning, sink, &[])).unwrap();
+
+    // Below the filter.
+    dispatcher.report(Event::new(Kind::CmdReceived, Action::Observed));
+    let mut event = Event::new(Kind::CmdStaleTime, Action::Blocked);
+    event.object_ref = Some("LD/LN.SPCSO1".into());
+    event.ctl_num = Some(0);
+    event.origin = Some((2, "é".repeat(40)));
+    event.raw = vec![0xab; 100];
+    dispatcher.report(event);
+
+    let json = rx.recv_timeout(Duration::from_secs(2)).unwrap().json();
+    assert_eq!(json["kind"], "cmd.stale_time");
+    assert_eq!(json["severity"], "alert");
+    assert_eq!(json["action"], "blocked");
+    assert_eq!(json["ref"], "LD/LN.SPCSO1");
+    assert_eq!(json["ctl_num"], 0);
+    assert_eq!(json["or_cat"], 2);
+    assert_eq!(json["or_ident"], "é".repeat(32));
+    assert_eq!(json["raw"], "ab".repeat(64));
+    assert_eq!(json["technique"], "T0855");
+    assert_eq!(json["iec62351_14"], "x-go-iec61850.cmd.stale_time");
+    assert!(json.get("fc").is_none());
+    assert_eq!(dropped.load(std::sync::atomic::Ordering::Relaxed), 0);
+}
+
+#[test]
+fn distinct_objects_and_always_kinds_are_not_folded_together() {
+    let (tx, rx) = std::sync::mpsc::sync_channel(8);
+    let dispatcher = Dispatcher::new(8, channel_sink(tx).0).unwrap();
+    for reference in ["a", "b"] {
+        let mut event = Event::new(Kind::AccessDenied, Action::Rejected);
+        event.object_ref = Some(reference.into());
+        dispatcher.report(event);
+    }
+    for _ in 0..2 {
+        dispatcher.report(Event::new(Kind::CtrlModeChange, Action::Observed));
+    }
+    for _ in 0..4 {
+        rx.recv_timeout(Duration::from_millis(500)).unwrap();
+    }
 }

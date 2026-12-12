@@ -956,10 +956,9 @@ impl Handler {
                 let Ok((domain, list)) = parse_object_name_elem(&mut nd) else {
                     break;
                 };
-                matched += 1;
-                if self.delete_dataset(&mut m, &domain, &list) {
-                    deleted += 1;
-                }
+                let (found, removed) = self.delete_dataset(&mut m, &domain, &list);
+                matched += u64::from(found);
+                deleted += u64::from(removed);
             }
         }
         Ok(cons(
@@ -973,22 +972,22 @@ impl Handler {
 
     /// Deletes a data set, unless it is a configured one or a control block
     /// refers to it (IEC 61850-7-2).
-    fn delete_dataset(&self, model: &mut model::Model, domain: &str, list: &str) -> bool {
+    /// Returns whether the data set exists, and whether it was removed.
+    fn delete_dataset(&self, model: &mut model::Model, domain: &str, list: &str) -> (bool, bool) {
         let Some((ln_name, ds_name)) = list.split_once('$') else {
-            return false;
+            return (false, false);
         };
-        match lookup_dataset(model, domain, list) {
-            Some(ds) if ds.deletable => {}
-            _ => return false,
-        }
-        if self.data_set_in_use(model, domain, ln_name, ds_name) {
-            return false;
+        let Some(ds) = lookup_dataset(model, domain, list) else {
+            return (false, false);
+        };
+        if !ds.deletable || self.data_set_in_use(model, domain, ln_name, ds_name) {
+            return (true, false);
         }
         let Some(ln) = model.device_mut(domain).and_then(|ld| ld.node_mut(ln_name)) else {
-            return false;
+            return (true, false);
         };
         ln.data_sets.retain(|ds| ds.name != ds_name);
-        true
+        (true, true)
     }
 
     /// Reports whether a control block names the data set `domain/ln$ds`: a
