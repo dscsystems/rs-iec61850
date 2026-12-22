@@ -122,16 +122,16 @@ pub(crate) async fn client_handshake(
     tls_peer_certificate: Option<&[u8]>,
 ) -> Result<(FramingReader, FramingWriter, InitiateRequest, AcseIdentity)> {
     let mut association = Association::client(security.config.clone(), security.peer.clone());
-    let called = if opts.called.is_empty() {
-        security.peer.acse()
-    } else {
-        opts.called.clone()
-    };
-    let calling = if opts.calling.is_empty() {
-        security.config.identity.ae.acse()
-    } else {
-        opts.calling.clone()
-    };
+    let called = opts
+        .called
+        .clone()
+        .filter(|id| !id.is_empty())
+        .unwrap_or_else(|| security.peer.acse());
+    let calling = opts
+        .calling
+        .clone()
+        .filter(|id| !id.is_empty())
+        .unwrap_or_else(|| security.config.identity.ae.acse());
     if AeTitle::from_acse(&called) != Some(security.peer.clone())
         || AeTitle::from_acse(&calling) != Some(security.config.identity.ae.clone())
     {
@@ -150,8 +150,10 @@ pub(crate) async fn client_handshake(
         &calling,
         &[env::external(5, &request)],
     );
-    let cp = presentation::build_cp_e2e(&aarq);
-    let response = match session::connect_client(&mut ct, &[], &[], &cp).await {
+    let (calling_psel, called_psel) = opts.p_selectors();
+    let cp = presentation::build_cp_e2e(calling_psel, called_psel, &aarq);
+    let (calling_ssel, called_ssel) = opts.s_selectors();
+    let response = match session::connect_client(&mut ct, calling_ssel, called_ssel, &cp).await {
         Ok(response) => response,
         Err(crate::osi::Error::Refused { user_data, .. }) => {
             let aare = presentation::parse_cpr_user_data(&user_data)?;

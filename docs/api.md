@@ -133,6 +133,58 @@ A server that accepts only the IEC 61850 ACSE application context, rather than
 the MMS one most expect, is reached with
 `Options::with_application_context(mms::ApplicationContext::Acsi)`.
 
+### Association addressing (AP-title, AE-qualifier, selectors)
+
+The client names both ends of the association in its connect request. Some
+devices refuse an association that omits these parameters or carries values
+other than the ones they are configured with, so take them from the device's
+SCL (`ConnectedAP/Address`) or its manual when the defaults are refused.
+
+| Parameter | Called (remote) | Calling (local) | Builder |
+|---|---|---|---|
+| AP-title | 1.1.1.999.1 | 1.1.1.999 | `with_called`, `with_calling` |
+| AE-qualifier | 12 | 12 | `with_called`, `with_calling` |
+| P-selector | `00 00 00 01` | `00 00 00 01` | `with_p_selectors` |
+| S-selector | `00 01` | `00 01` | `with_s_selectors` |
+| T-selector | `00 01` | `00 01` | `with_t_selectors` |
+
+The selector builders take the called value, then the calling one; `None`
+keeps the default and an empty vector leaves the selector out:
+
+```rust
+use iec61850::client::Options;
+use iec61850::mms::AcseIdentity;
+
+let options = Options::new()
+    .with_called(AcseIdentity {
+        ap_title: Some(iec61850::asn1::Oid::from([1, 3, 9999, 23])),
+        ae_qualifier: Some(23),
+        ..Default::default()
+    })
+    .with_s_selectors(Some(vec![0, 2]), None);
+```
+
+An empty identity, `AcseIdentity::default()`, sends no AP-title or
+AE-qualifier. An identity you set with `with_called` must also be the one the
+server responds with, if it names one; the default is not checked.
+
+Versions up to 0.11.0 never sent an S-selector, and sent an AP-title and
+AE-qualifier only when the application set an identity. A device that accepted
+those requests and refuses the new defaults is reached as before with:
+
+```rust
+use iec61850::client::Options;
+use iec61850::mms::AcseIdentity;
+
+let options = Options::new()
+    .with_called(AcseIdentity::default())
+    .with_calling(AcseIdentity::default())
+    .with_s_selectors(Some(Vec::new()), Some(Vec::new()));
+```
+
+With E2E the identities are mandatory and default to the AE titles of the E2E
+configuration; an empty identity does not remove them.
+
 ### Connection lifecycle
 
 ```rust

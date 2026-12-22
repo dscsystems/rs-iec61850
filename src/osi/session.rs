@@ -37,6 +37,9 @@ const PI_REASON_CODE: u8 = 0x32;
 /// following octets carry its user data (the presentation CPR).
 pub const REASON_USER_DATA: u8 = 2;
 
+/// The session selector common IEC 61850 stacks use, calling and called.
+pub const DEFAULT_SSEL: &[u8] = &[0x00, 0x01];
+
 /// Sends a CONNECT SPDU carrying `user_data` (the presentation CP PDU) and
 /// returns the user data from the peer's ACCEPT SPDU.
 pub async fn connect_client<T>(
