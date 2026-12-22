@@ -65,6 +65,11 @@ pub struct Spdu {
     pub time_of_current_key: u32,
     pub time_to_next_key: i16,
     pub payloads: Vec<Payload>,
+    /// The APDU length of each payload element counts the APDU alone. By
+    /// default it also counts the two octets of the length field itself, as
+    /// libiec61850 writes it, and reads it from 1.6.3 on. [`marshal`] writes
+    /// the form this says, and [`unmarshal`] sets it to the form it found.
+    pub apdu_only_length: bool,
     /// How the SPDU was protected. Set by [`unmarshal`] and ignored by
     /// [`marshal`], which protects an SPDU as its key says.
     pub signed: bool,
@@ -79,6 +84,7 @@ pub(crate) const COMMON_LEN: u8 = 10; // SPDU length, SPDU number, version
 const TAG_SIGNATURE: u8 = 0x85; // MAC or GCM tag after the user data
 const TAG_PADDING: u8 = 0xaf; // padding before the signature
 const ELEMENT_HEADER: usize = 6; // payload type, simulation, APPID, APDU length
+const LENGTH_FIELD: usize = 2; // the APDU length, which counts itself by default
 pub(crate) const GCM_IV_LEN: usize = 12;
 const GCM_TAG_LEN: usize = 16;
 
@@ -101,6 +107,9 @@ const GCM_TAG_LEN: usize = 16;
 /// { type(1) simulation(1) APPID(2) APDU length(2) APDU }...
 /// 85 len MAC                     when signed or encrypted
 /// ```
+///
+/// The APDU length counts its own two octets and the APDU, or the APDU alone
+/// with [`Spdu::apdu_only_length`].
 ///
 /// A MAC covers everything before its tag. Encryption covers the payload
 /// elements, with everything before them as additional authenticated data,
@@ -127,9 +136,11 @@ pub(crate) fn marshal_with_iv(s: &Spdu, key: Option<&Key>, iv: [u8; GCM_IV_LEN])
     let encrypt = key.is_some_and(|k| k.sec != SecAlgorithm::NONE);
     let iv: &[u8] = if encrypt { &iv } else { &[] };
 
+    // Octets the APDU length counts beside the APDU.
+    let counted = if s.apdu_only_length { 0 } else { LENGTH_FIELD };
     let mut user_len = 0usize;
     for p in &s.payloads {
-        if p.apdu.len() > 0xffff {
+        if p.apdu.len() + counted > 0xffff {
             return Err(Error::Malformed(format!(
                 "APDU of {} octets exceeds the 16-bit length",
                 p.apdu.len()
@@ -173,7 +184,7 @@ pub(crate) fn marshal_with_iv(s: &Spdu, key: Option<&Key>, iv: [u8; GCM_IV_LEN])
     for p in &s.payloads {
         b.extend_from_slice(&[p.kind.0, u8::from(p.simulation)]);
         b.extend_from_slice(&p.app_id.to_be_bytes());
-        b.extend_from_slice(&(p.apdu.len() as u16).to_be_bytes());
+        b.extend_from_slice(&((p.apdu.len() + counted) as u16).to_be_bytes());
         b.extend_from_slice(&p.apdu);
     }
 
@@ -206,9 +217,10 @@ pub(crate) fn marshal_with_iv(s: &Spdu, key: Option<&Key>, iv: [u8; GCM_IV_LEN])
 ///
 /// The session and common header lengths and the SPDU length are not relied
 /// on, since implementations disagree on what they count; the fields are read
-/// in order and every length that delimits data is bounds checked. An element
-/// whose APDU length exceeds what remains by exactly two octets is accepted,
-/// as libiec61850 writes one (it counts the length field itself).
+/// in order and every length that delimits data is bounds checked. The APDU
+/// lengths may count their own field or not, the same way throughout an SPDU:
+/// the form in which the elements fill the user data exactly is the one used,
+/// and [`Spdu::apdu_only_length`] reports it.
 pub fn unmarshal(b: &[u8], keys: Option<&KeyStore>) -> Result<Spdu> {
     let mut r = Reader { b, off: 0, short: false };
     if r.u8() != CLTP_LI || r.u8() != CLTP_UD {
@@ -345,32 +357,55 @@ pub fn unmarshal(b: &[u8], keys: Option<&KeyStore>) -> Result<Spdu> {
         }
     }
 
+    let counted = split_payloads(&user, LENGTH_FIELD);
+    s.payloads = match counted {
+        Ok(payloads) if known_types(&payloads) => payloads,
+        // Both forms can fit by coincidence, so one that yields unknown
+        // payload types gives way to one that does not.
+        counted => match split_payloads(&user, 0) {
+            Ok(alone) if counted.is_err() || known_types(&alone) => {
+                s.apdu_only_length = true;
+                alone
+            }
+            alone => counted.or(alone)?,
+        },
+    };
+    Ok(s)
+}
+
+/// Reads the payload elements of `user`, whose APDU lengths count `counted`
+/// octets beside the APDU. The elements must fill `user`.
+fn split_payloads(user: &[u8], counted: usize) -> Result<Vec<Payload>> {
+    let mut out = Vec::new();
     let mut off = 0;
     while off < user.len() {
         if user.len() - off < ELEMENT_HEADER {
             return Err(Error::Malformed("truncated payload element".into()));
         }
         let h = &user[off..off + ELEMENT_HEADER];
-        let mut n = usize::from(u16::from_be_bytes([h[4], h[5]]));
-        let mut p = Payload {
+        off += ELEMENT_HEADER;
+        let length = usize::from(u16::from_be_bytes([h[4], h[5]]));
+        let rest = user.len() - off;
+        let Some(n) = length.checked_sub(counted).filter(|n| *n <= rest) else {
+            return Err(Error::Malformed(format!(
+                "APDU length {length}, {rest} octets remain"
+            )));
+        };
+        out.push(Payload {
             kind: PayloadType(h[0]),
             simulation: h[1] != 0,
             app_id: u16::from_be_bytes([h[2], h[3]]),
-            apdu: Vec::new(),
-        };
-        off += ELEMENT_HEADER;
-        let rest = user.len() - off;
-        if n > rest {
-            if n != rest + 2 {
-                return Err(Error::Malformed(format!("APDU of {n} octets, {rest} remain")));
-            }
-            n = rest;
-        }
-        p.apdu = user[off..off + n].to_vec();
+            apdu: user[off..off + n].to_vec(),
+        });
         off += n;
-        s.payloads.push(p);
     }
-    Ok(s)
+    Ok(out)
+}
+
+fn known_types(payloads: &[Payload]) -> bool {
+    payloads
+        .iter()
+        .all(|p| (PayloadType::TUNNELLED.0..=PayloadType::MANAGEMENT.0).contains(&p.kind.0))
 }
 
 fn gcm_seal(k: &Key, iv: &[u8], plain: &[u8], aad: &[u8]) -> Result<Vec<u8>> {

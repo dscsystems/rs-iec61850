@@ -73,7 +73,13 @@ PIDS+=($!)
 PIDS+=($!)
 sleep 1
 
+# 1.6.3 changed how the R-GOOSE/R-SV receiver reads the APDU length; tell the
+# tests when the source built is older.
+BEFORE_163=
+grep -q asduPayloadLength "$SEC/src/r_session/r_session.c" || BEFORE_163=1
+
 cd "$ROOT"
+IEC61850_C_RSESSION_BEFORE_163="$BEFORE_163" \
 IEC61850_TEST_SERVER="127.0.0.1:$BASIC_PORT" \
 IEC61850_TEST_CONTROL_SERVER="127.0.0.1:$CTL_PORT" \
 IEC61850_TEST_LOG_SERVER="127.0.0.1:$LOG_PORT" \

@@ -796,6 +796,23 @@ async fn an_sbo_control_requires_a_matching_select() {
     assert!(s.read(format!("{object}.stVal"), Fc::St).unwrap().as_bool());
 }
 
+/// A server may refuse a second select, so Operate uses the one already made.
+#[tokio::test]
+async fn operate_uses_an_explicit_select() {
+    for model in [CtlModel::SboNormal, CtlModel::SboEnhanced] {
+        let (c, _s) = connected_with_cf(&[("ctlModel", ctl_model(model))]).await;
+        let co = c.control_for(format!("{LD}/GGIO1.SPCSO1")).await.unwrap();
+        let opts = iec61850::client::ControlOptions::new();
+        match model {
+            CtlModel::SboNormal => co.select().await.expect("selected"),
+            _ => co.select_with_value(Value::boolean(true), &opts).await.expect("selected"),
+        }
+        co.operate(Value::boolean(true), &opts)
+            .await
+            .unwrap_or_else(|e| panic!("{model}: {e}"));
+    }
+}
+
 #[tokio::test]
 async fn an_unselected_operate_on_an_sbo_object_is_refused() {
     let (c, s) = connected().await;

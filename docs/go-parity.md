@@ -1,7 +1,6 @@
 # Go implementation comparison
 
-Reference: the local `go-iec61850` checkout at `77ff5c7` (v0.9.1, 12 December
-2026). This is a feature-level comparison, not a claim of IEC conformance or a
+Reference: the local `go-iec61850` checkout at `90d2c29` (21 December 2026). This is a feature-level comparison, not a claim of IEC conformance or a
 complete public-symbol equivalence audit. Rust's existing ACSI, process-bus,
 SCL and group-security implementations already cover most of the Go library.
 
@@ -155,6 +154,25 @@ mms-interop `iec61850-rust` server serves `ResvTms` as an integer and then
 refuses one, so Go v0.9.1 cannot enable its buffered block.
 
 The mms-interop suite now pins the v1.8.0 adapter images, as Go's does.
+
+## Follow-up against Go `90d2c29`
+
+Brought over from Go's `9a9ea98` and `4378a21` (21 December 2026):
+
+- The server's BRCB attributes follow the IEC 61850-8-1 order, `Owner` last,
+  and `SqNum` and `ResvTms` are described at their widths.
+- A setting that SCL declares under `SG` or `SE` alone is served under both.
+- `ControlObject::operate` uses an earlier explicit select, and a
+  `ControlError` without a cause says so.
+- `Client::logs` finds a device's logs by the `LogRef` of its log control
+  blocks; `iedx` uses it.
+- R-GOOSE and R-SV APDU lengths count their own field, as libiec61850 1.6.3
+  reads them. `apdu_only_length` on `rsession::Config` and `Spdu` keeps the
+  previous form for 1.6.2 and earlier, and both forms are read. The two
+  fields are new public struct fields.
+
+Go's `5a9f1e2`, enabling a BRCB whose `ResvTms` write is refused as mistyped,
+matches what Rust already did (see below).
 
 ## Security events and terminal tools
 

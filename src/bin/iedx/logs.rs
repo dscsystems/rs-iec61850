@@ -2,7 +2,7 @@
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use iec61850::client::{AcsiClass, LogEntry};
+use iec61850::client::LogEntry;
 use iec61850::model::ObjectReference;
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -55,8 +55,12 @@ impl LogsPanel {
             };
             let mut refs = Vec::new();
             for ld in &devices {
-                let found = client.browse(ld, &[AcsiClass::Log]).await.unwrap_or_default();
-                refs.extend(found.into_iter().map(|e| e.reference));
+                for log in client.logs(ld).await.unwrap_or_default() {
+                    // A log outside any device is named by every device using it.
+                    if !refs.contains(&log) {
+                        refs.push(log);
+                    }
+                }
             }
             ctx.send(Msg::LogsLoaded(refs));
         });

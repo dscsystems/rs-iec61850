@@ -48,6 +48,11 @@ pub struct Config {
     /// The protocol version sent, 1 or 2 (2 when 0). Both are accepted on
     /// receipt. Version 1 cannot carry encryption.
     pub version: u16,
+    /// Sends APDU lengths that do not count the length field itself (see
+    /// [`Spdu::apdu_only_length`]). libiec61850 up to 1.6.2 receives only
+    /// that form, and 1.6.3 and later only the default one. Both are accepted
+    /// on receipt.
+    pub apdu_only_length: bool,
     /// Accepts SPDUs that carry no key. By default they are refused: a
     /// receiver that holds keys expects its publishers to use them, and one
     /// that accepts unsecured traffic can be fed forged messages by anyone on
@@ -386,6 +391,7 @@ impl Session {
             si,
             number: self.number.load(Ordering::Relaxed),
             version: self.cfg.version,
+            apdu_only_length: self.cfg.apdu_only_length,
             payloads,
             ..Default::default()
         };

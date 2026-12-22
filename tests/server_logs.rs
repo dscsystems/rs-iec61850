@@ -165,6 +165,15 @@ async fn a_data_change_is_logged() {
     assert_eq!(after[0].entry_id, entries[1].entry_id);
 }
 
+/// The logs of a device go by their own names, not by those of the control
+/// blocks writing them.
+#[tokio::test]
+async fn the_logs_of_a_device_are_listed_ready_to_query() {
+    let (_s, c) = start(log_model(), Options::new()).await;
+    let logs = c.logs(LD).await.unwrap();
+    assert_eq!(logs, [model::ObjectReference::new(LOG)]);
+}
+
 /// A log larger than one PDU arrives whole: the server pages it with
 /// moreFollows, and the client continues after the last entry of each page.
 #[tokio::test]

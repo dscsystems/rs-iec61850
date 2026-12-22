@@ -95,6 +95,27 @@ fn tampering_is_detected() {
     assert!(matches!(err, Err(Error::Authentication(_))), "{err:?}");
 }
 
+/// The APDU length counts its own two octets, or, with `apdu_only_length`,
+/// the APDU alone. Both are read, and the form found is reported.
+#[test]
+fn the_apdu_length_is_sent_and_read_in_both_forms() {
+    let payloads = vec![
+        Payload { kind: PayloadType::GOOSE, app_id: 0x3001, apdu: vec![0x61, 0x00], ..Default::default() },
+        Payload { kind: PayloadType::SV, app_id: 0x4001, apdu: vec![0x60, 0x01, 0x00], ..Default::default() },
+    ];
+    for (apdu_only_length, first) in [(false, [0, 4]), (true, [0, 2])] {
+        let input = Spdu { si: SessionId::GOOSE, payloads: payloads.clone(), apdu_only_length, ..Default::default() };
+        let b = marshal(&input, None).unwrap();
+        // The length field of the first element, before its two-octet APDU.
+        let second = 6 + payloads[1].apdu.len();
+        let at = b.len() - second - 4;
+        assert_eq!(b[at..at + 2], first, "apdu_only_length {apdu_only_length}");
+        let out = unmarshal(&b, None).unwrap();
+        assert_eq!(out.payloads, payloads);
+        assert_eq!(out.apdu_only_length, apdu_only_length);
+    }
+}
+
 #[test]
 fn marshal_round_trips() {
     let payloads = vec![
