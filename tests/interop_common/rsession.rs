@@ -20,16 +20,27 @@ pub fn key(sec: SecAlgorithm, sig: SigAlgorithm, material: &[u8]) -> Option<Key>
     })
 }
 
-/// What libiec61850 publishes: unsecured, HMAC-SHA256-128, AES-GCM. (Its
-/// HMAC-SHA256-256 has a length octet of 16 before a 32-octet MAC, which no
-/// receiver can take.)
+/// Says that the peer is built from libiec61850 1.6.2 or earlier
+/// (interop/libiec.sh finds out), whose receiver expects an APDU length that
+/// does not count its own field.
+fn before_libiec_163() -> bool {
+    std::env::var("IEC61850_C_RSESSION_BEFORE_163").is_ok_and(|v| !v.is_empty())
+}
+
+/// What libiec61850 publishes: unsecured, HMAC-SHA256, AES-GCM. Before 1.6.3
+/// its HMAC-SHA256-256 has a length octet of 16 before a 32-octet MAC, which
+/// no receiver can take, so that mode is left out.
 pub fn from_libiec() -> Vec<(&'static str, Option<Key>)> {
-    vec![
+    let mut modes = vec![
         ("unsecured", None),
         ("HMAC-SHA256-128", key(SecAlgorithm::NONE, SigAlgorithm::HMAC_SHA256_128, KEY16)),
         ("AES-128-GCM", key(SecAlgorithm::AES_128_GCM, SigAlgorithm::NONE, KEY16)),
         ("AES-256-GCM", key(SecAlgorithm::AES_256_GCM, SigAlgorithm::NONE, &KEY32)),
-    ]
+    ];
+    if !before_libiec_163() {
+        modes.push(("HMAC-SHA256-256", key(SecAlgorithm::NONE, SigAlgorithm::HMAC_SHA256_256, &KEY32)));
+    }
+    modes
 }
 
 /// What libiec61850 receives; it refuses a version 2 SPDU without a key.
@@ -166,7 +177,7 @@ pub async fn goose_to(bin: &str, modes: Vec<(&'static str, Option<Key>)>) {
         args.extend(peer_args(&k));
         args.push("3".into());
         let (child, out) = start_subscriber(bin, args).await;
-        let s = Arc::new(Session::open(Config { remote: format!("127.0.0.1:{port}"), ..config(&k) }).unwrap());
+        let s = Arc::new(Session::open(Config { remote: format!("127.0.0.1:{port}"), apdu_only_length: before_libiec_163(), ..config(&k) }).unwrap());
         let p = goose::Publisher::new(
             s.clone(),
             goose::PublisherConfig {
@@ -223,7 +234,7 @@ pub async fn sv_to(bin: &str, modes: Vec<(&'static str, Option<Key>)>) {
         args.extend(peer_args(&k));
         args.push("3".into());
         let (child, out) = start_subscriber(bin, args).await;
-        let s = Session::open(Config { remote: format!("127.0.0.1:{port}"), ..config(&k) }).unwrap();
+        let s = Session::open(Config { remote: format!("127.0.0.1:{port}"), apdu_only_length: before_libiec_163(), ..config(&k) }).unwrap();
         for i in 0..3u16 {
             let pdu = sv::Pdu {
                 app_id: 0x4001,

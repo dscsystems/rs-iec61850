@@ -302,11 +302,20 @@ fn build_rcb_object(
     // reference", which is resolved when a report is sent (rpt_id_of).
     let rpt_id = rc.rpt_id.clone();
 
+    // Also names the basic type, which gives the attribute's declared integer
+    // width.
+    let typed = |name: &str, btype: &str, v: Value| DataAttribute {
+        btype: btype.to_string(),
+        ..attr(name, v)
+    };
+
     let attributes = if rc.buffered {
         // Buffered reports carry an EntryID and a TimeofEntry, so those option
         // bits are always set whatever the configuration says. Owner names the
         // client holding the block, and is the only way a client learns that,
-        // so it exists even while the block is unreserved.
+        // so it exists even while the block is unreserved. The order is that of
+        // IEC 61850-8-1: clients read the block as one structure and some
+        // decode it by position.
         opt_flds |= OptFlds::ENTRY_ID | OptFlds::TIME_OF_ENTRY | OptFlds::BUF_OVFL;
         vec![
             attr("RptID", Value::visible_string(&rpt_id)),
@@ -315,15 +324,15 @@ fn build_rcb_object(
             attr("ConfRev", Value::uint32(rc.conf_rev)),
             attr("OptFlds", opt_flds.value()),
             attr("BufTm", Value::uint32(rc.buf_time)),
-            attr("SqNum", Value::uint16(0)),
+            typed("SqNum", "INT16U", Value::uint16(0)),
             attr("TrgOps", trg_ops.value()),
             attr("IntgPd", Value::uint32(rc.intg_pd)),
             attr("GI", Value::boolean(false)),
             attr("PurgeBuf", Value::boolean(false)),
-            attr("Owner", Value::octet_string(Vec::new())),
             attr("EntryID", Value::octet_string(vec![0u8; 8])),
             attr("TimeofEntry", Value::binary_time(binary_time_epoch())),
-            attr("ResvTms", Value::int16(0)),
+            typed("ResvTms", "INT16", Value::int16(0)),
+            attr("Owner", Value::octet_string(Vec::new())),
         ]
     } else {
         vec![
@@ -334,7 +343,7 @@ fn build_rcb_object(
             attr("ConfRev", Value::uint32(rc.conf_rev)),
             attr("OptFlds", opt_flds.value()),
             attr("BufTm", Value::uint32(rc.buf_time)),
-            attr("SqNum", Value::uint8(0)),
+            typed("SqNum", "INT8U", Value::uint8(0)),
             attr("TrgOps", trg_ops.value()),
             attr("IntgPd", Value::uint32(rc.intg_pd)),
             attr("GI", Value::boolean(false)),
@@ -512,6 +521,23 @@ mod tests {
         assert!(brcb.attribute("PurgeBuf").is_some());
         assert!(brcb.attribute("ResvTms").is_some());
         assert_eq!(brcb.attributes[0].fc, Fc::Br);
+
+        // The order of IEC 61850-8-1, for clients that decode by position.
+        let names: Vec<&str> = brcb.attributes.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "RptID", "RptEna", "DatSet", "ConfRev", "OptFlds", "BufTm", "SqNum", "TrgOps",
+                "IntgPd", "GI", "PurgeBuf", "EntryID", "TimeofEntry", "ResvTms", "Owner",
+            ]
+        );
+        for (block, name, btype) in [
+            (brcb, "SqNum", "INT16U"),
+            (brcb, "ResvTms", "INT16"),
+            (urcb, "SqNum", "INT8U"),
+        ] {
+            assert_eq!(block.attribute(name).unwrap().btype, btype, "{name}");
+        }
 
         // A buffered report always carries its EntryID, whatever was
         // configured, so the option bits must say so.

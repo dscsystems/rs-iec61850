@@ -120,6 +120,12 @@ fn build_manager(
     clock: Arc<Clock>,
     declared: bool,
 ) -> Option<SettingGroupManager> {
+    for ln in &mut ld.nodes {
+        for object in &mut ln.objects {
+            complete_sg_pairs(object);
+        }
+    }
+
     // Pair SG and SE attributes by their path within the device.
     let mut sg_paths: BTreeMap<String, ObjectReference> = BTreeMap::new();
     let mut se_paths: BTreeMap<String, ObjectReference> = BTreeMap::new();
@@ -185,6 +191,43 @@ fn lookup_value(ld: &LogicalDevice, reference: &ObjectReference, fc: Fc) -> Opti
         da = da.child(name)?;
     }
     da.value.clone()
+}
+
+/// Gives every setting both its `SG` and its `SE` attribute. IEC 61850-7-3
+/// defines a setting under both constraints, but SCL can declare it only once:
+/// attribute names are unique within a DOType. Without the counterpart an `SG`
+/// setting could not be edited, and an `SE` one would have no active value.
+fn complete_sg_pairs(object: &mut DataObject) {
+    let has = |name: &str, fc: Fc| object.attributes.iter().any(|a| a.name == name && a.fc == fc);
+    let missing: Vec<(usize, Fc)> = object
+        .attributes
+        .iter()
+        .enumerate()
+        .filter_map(|(i, a)| match a.fc {
+            Fc::Sg if !has(&a.name, Fc::Se) => Some((i, Fc::Se)),
+            Fc::Se if !has(&a.name, Fc::Sg) => Some((i, Fc::Sg)),
+            _ => None,
+        })
+        .collect();
+    // From the back, so the earlier positions stay valid.
+    for (i, fc) in missing.into_iter().rev() {
+        let twin = clone_with_fc(&object.attributes[i], fc);
+        object.attributes.insert(i + 1, twin);
+    }
+    for sub in &mut object.objects {
+        complete_sg_pairs(sub);
+    }
+}
+
+/// Copies an attribute and everything below it under another functional
+/// constraint.
+fn clone_with_fc(a: &DataAttribute, fc: Fc) -> DataAttribute {
+    DataAttribute {
+        fc,
+        fc_name: String::new(),
+        children: a.children.iter().map(|c| clone_with_fc(c, fc)).collect(),
+        ..a.clone()
+    }
 }
 
 /// Walks a data object collecting the leaf attributes served under `SG` and
@@ -538,6 +581,22 @@ mod tests {
         );
         // The SGCB is served under SP, alongside ordinary set points.
         assert!(sgcb.attributes.iter().all(|a| a.fc == Fc::Sp));
+    }
+
+    /// SCL can name an attribute only once in a DOType, so a setting declared
+    /// under one constraint is served under both.
+    #[test]
+    fn a_setting_declared_once_is_served_under_sg_and_se() {
+        for declared in [Fc::Sg, Fc::Se] {
+            let mut m = device_with_settings();
+            let ptoc = m.devices[0].node_mut("PTOC1").unwrap();
+            ptoc.object_mut("OpDlTmms").unwrap().attributes.retain(|a| a.fc == declared);
+
+            let mgrs = materialise_sgcbs(&mut m, 2);
+            assert_eq!(mgrs["DEMOPROT"].setting_count(), 1, "{declared}");
+            assert_eq!(setting(&m, Fc::Sg), 1000, "{declared}");
+            assert_eq!(setting(&m, Fc::Se), 1000, "{declared}");
+        }
     }
 
     #[test]

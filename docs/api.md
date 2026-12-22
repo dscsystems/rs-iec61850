@@ -304,7 +304,9 @@ recent one, for control structures written directly.
 
 The lower-level steps are exposed too: `select`, `select_with_value`, `cancel`,
 `ctl_val_spec` (what type of `ctlVal` the device will accept), and
-`ControlOptions::with_model` to override the model.
+`ControlOptions::with_model` to override the model. After an explicit `select`
+or `select_with_value`, `operate` does not select again, as servers may refuse
+a second select.
 
 One control sequence carries one control number throughout, which
 `ControlObject` allocates and reuses; a server that compares the operate's
@@ -356,12 +358,18 @@ file-non-existent, 8 duplicate-filename, 6 access-denied.
 
 ### Logs
 
+A log goes by its own name, `LD/LN.LogName` (or `/LogName` outside any logical
+device), not by that of the control block writing it, `LD/LN.LG.LCBName`.
+`logs` lists the references of a device's logs, following each block's
+`LogRef`.
+
 ```rust
+let logs = client.logs("ied1LD0").await?;            // [ied1LD0/LLN0.EventLog]
 let entries = client
-    .query_log_by_time("ied1LD0/LLN0.LG.EventLog", an_hour_ago, now)
+    .query_log_by_time("ied1LD0/LLN0.EventLog", an_hour_ago, now)
     .await?;
 let more = client
-    .query_log_after("ied1LD0/LLN0.LG.EventLog", t, &last_entry_id)
+    .query_log_after("ied1LD0/LLN0.EventLog", t, &last_entry_id)
     .await?;
 ```
 

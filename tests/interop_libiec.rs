@@ -563,26 +563,48 @@ mod tls_interop {
         panic!("nothing listening on {addr}");
     }
 
+    /// A test authority, and an RSA client certificate it issued.
+    fn issue_client(name: &str) -> (rcgen::Certificate, rcgen::Certificate, rcgen::KeyPair) {
+        let ca_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let mut p = rcgen::CertificateParams::default();
+        p.distinguished_name = rcgen::DistinguishedName::new();
+        p.distinguished_name.push(rcgen::DnType::CommonName, "scada-ca");
+        p.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        p.key_usages = vec![rcgen::KeyUsagePurpose::KeyCertSign];
+        let ca = p.self_signed(&ca_key).unwrap();
+        let key = rcgen::KeyPair::generate_rsa_for(&rcgen::PKCS_RSA_SHA256, rcgen::RsaKeySize::_2048).unwrap();
+        let mut p = rcgen::CertificateParams::default();
+        p.distinguished_name = rcgen::DistinguishedName::new();
+        p.distinguished_name.push(rcgen::DnType::CommonName, name);
+        p.key_usages = vec![rcgen::KeyUsagePurpose::DigitalSignature];
+        let cert = p.signed_by(&key, &ca, &ca_key).unwrap();
+        (ca, cert, key)
+    }
+
     /// This crate's client, under the profile, against libiec61850's TLS
-    /// server: the server knows the example client certificate, and the
-    /// client verifies the server to the example root and by its name.
+    /// server: the server knows the client certificate, and the client
+    /// verifies the server to the example root and by its name. The example
+    /// client certificate expired in 2022, which libiec61850 refuses from
+    /// 1.6.3 on, so one issued here takes the place of the file the server
+    /// loads.
     #[tokio::test]
     async fn client_against_libiec_tls_server() {
         let Some(bin) = need("IEC61850_C_TLS_SERVER") else { return };
         let Some(certs) = need("IEC61850_C_TLS_CERTS") else { return };
         let src = Path::new(&certs).join("tls_server_example");
-        let cli = Path::new(&certs).join("tls_client_example");
         let work = temp_dir("tls-server");
-        for f in ["server_CA1_1.key", "server_CA1_1.pem", "root_CA1.pem", "client_CA1_1.pem", "client_CA1_2.pem"] {
+        for f in ["server_CA1_1.key", "server_CA1_1.pem", "root_CA1.pem", "client_CA1_2.pem"] {
             std::fs::copy(src.join(f), work.join(f)).unwrap();
         }
+        let (_, cli, cli_key) = issue_client("rust-client");
+        std::fs::write(work.join("client_CA1_1.pem"), cli.pem()).unwrap();
         let srv = CServer::start(&bin, &[], &work);
         let addr = "127.0.0.1:3782";
         wait_listening(addr).await;
 
         let options = |name: &str| TlsOptions {
-            certificates: vec![cert(&cli.join("client_CA1_1.pem"))],
-            key: Some(key(&cli.join("client_CA1_1.key"))),
+            certificates: vec![cli.der().clone()],
+            key: Some(PrivateKeyDer::Pkcs8(cli_key.serialize_der().into())),
             roots: vec![cert(&src.join("root_CA1.pem"))],
             server_name: name.into(),
             ..Default::default()
@@ -614,23 +636,16 @@ mod tls_interop {
         let work = temp_dir("tls-client");
         std::fs::copy(src.join("root_CA1.pem"), work.join("root_CA1.pem")).unwrap();
 
-        // A test authority, and the RSA client certificate the C client
-        // loads from client.crt and client.key.
-        let ca_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
-        let mut p = rcgen::CertificateParams::default();
-        p.distinguished_name = rcgen::DistinguishedName::new();
-        p.distinguished_name.push(rcgen::DnType::CommonName, "scada-ca");
-        p.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
-        p.key_usages = vec![rcgen::KeyUsagePurpose::KeyCertSign];
-        let ca = p.self_signed(&ca_key).unwrap();
-        let cli_key = rcgen::KeyPair::generate_rsa_for(&rcgen::PKCS_RSA_SHA256, rcgen::RsaKeySize::_2048).unwrap();
-        let mut p = rcgen::CertificateParams::default();
-        p.distinguished_name = rcgen::DistinguishedName::new();
-        p.distinguished_name.push(rcgen::DnType::CommonName, "c-client");
-        p.key_usages = vec![rcgen::KeyUsagePurpose::DigitalSignature];
-        let cli = p.signed_by(&cli_key, &ca, &ca_key).unwrap();
-        std::fs::write(work.join("client.crt"), cli.pem()).unwrap();
-        std::fs::write(work.join("client.key"), cli_key.serialize_pem()).unwrap();
+        // The C client loads its certificate and key from its directory, as
+        // client.crt and client.key up to libiec61850 1.6.2 and as
+        // client_CA1_1.pem and client_CA1_1.key from 1.6.3 on.
+        let (ca, cli, cli_key) = issue_client("c-client");
+        for name in ["client.crt", "client_CA1_1.pem"] {
+            std::fs::write(work.join(name), cli.pem()).unwrap();
+        }
+        for name in ["client.key", "client_CA1_1.key"] {
+            std::fs::write(work.join(name), cli_key.serialize_pem()).unwrap();
+        }
 
         let events: Arc<Mutex<Vec<String>>> = Arc::default();
         let e = events.clone();

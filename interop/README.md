@@ -102,7 +102,9 @@ pkill -f 'target/debug/ied-server'
 `tests/interop_libiec.rs` runs this crate against libiec61850, the C
 implementation most IEDs and test tools build on. Every test is gated on an
 environment variable naming the C program it drives, so `cargo test` without
-them skips the lot; `libiec.sh` supplies them. The C side (libiec61850 1.6,
+them skips the lot; `libiec.sh` supplies them. The C side (libiec61850 1.6.3,
+or an older cached build, for which the R-session tests send the previous APDU
+length form;
 plain, with mbedtls 3.6 for R-GOOSE/R-SV and TLS, and with MMS fileRename
 compiled in, plus the `mms_peer` and `rsession_peer` drivers) is built by the
 go-iec61850 harness, whose cache this reuses:

@@ -48,7 +48,11 @@ impl std::fmt::Display for ControlError {
         }
         match &self.source {
             Some(e) => write!(f, "client: control {} failed: {e}", self.stage),
-            None => write!(f, "client: control {} failed", self.stage),
+            None => write!(
+                f,
+                "client: control {} failed: refused with no cause given",
+                self.stage
+            ),
         }
     }
 }
@@ -177,6 +181,9 @@ struct Sequence {
     ctl_num: u8,
     /// A sequence is open, so the control number must be reused.
     in_sequence: bool,
+    /// The open sequence was selected; the next operate does not select
+    /// again.
+    selected: bool,
     ctl_val_spec: Option<TypeSpec>,
 }
 
@@ -255,13 +262,15 @@ impl ControlObject<'_> {
     }
 
     /// Performs a complete control operation appropriate to the model: for SBO
-    /// models it selects first.
+    /// models it selects first, unless [`select`](ControlObject::select) or
+    /// [`select_with_value`](ControlObject::select_with_value) already did, as
+    /// servers may refuse a second select.
     ///
     /// `value` is the `ctlVal`: a boolean for SPC and DPC, a numeric for INC,
     /// and an `AnalogueValue` structure for APC.
     pub async fn operate(&self, value: Value, opts: &ControlOptions) -> Result<()> {
         let model = opts.model.unwrap_or(self.model);
-        if model.has_select() {
+        if model.has_select() && !self.is_selected() {
             self.do_select(value.clone(), opts, model).await?;
         }
         self.do_operate(value, opts).await
@@ -286,6 +295,7 @@ impl ControlObject<'_> {
             self.end_sequence();
             return Err(ControlError::new(Stage::Select, AddCause::SELECT_FAILED).into());
         }
+        self.set_selected();
         Ok(())
     }
 
@@ -321,6 +331,7 @@ impl ControlObject<'_> {
             let cause = self.last_appl_error("SBOw", num);
             return Err(ControlError::with_source(Stage::Select, cause, code).into());
         }
+        self.set_selected();
         Ok(())
     }
 
@@ -484,7 +495,18 @@ impl ControlObject<'_> {
 
     /// Closes the current sequence, so the next one takes a fresh number.
     fn end_sequence(&self) {
-        self.sequence.lock().unwrap().in_sequence = false;
+        let mut seq = self.sequence.lock().unwrap();
+        seq.in_sequence = false;
+        seq.selected = false;
+    }
+
+    /// Records that the server granted the open sequence's select.
+    fn set_selected(&self) {
+        self.sequence.lock().unwrap().selected = true;
+    }
+
+    fn is_selected(&self) -> bool {
+        self.sequence.lock().unwrap().selected
     }
 
     /// Constructs the operate structure:
@@ -594,6 +616,15 @@ mod tests {
         );
         assert!(e.to_string().contains("select"));
         assert!(e.to_string().contains("object-access-denied"));
+    }
+
+    #[test]
+    fn a_control_error_without_a_cause_says_so() {
+        let e = ControlError::new(Stage::Operate, AddCause::UNKNOWN);
+        assert_eq!(
+            e.to_string(),
+            "client: control operate failed: refused with no cause given"
+        );
     }
 
     #[test]
