@@ -30,8 +30,8 @@ pub use client_ext::{
     JournalStatus, ObtainSource, ServerStatus,
 };
 pub use conn::{
-    AcseIdentity, ApplicationContext, Conn, HandlerId, Options, Outstanding, State,
-    DEFAULT_REQUEST_TIMEOUT,
+    default_called_identity, default_calling_identity, AcseIdentity, ApplicationContext, Conn,
+    HandlerId, Options, Outstanding, State, DEFAULT_REQUEST_TIMEOUT,
 };
 pub use errors::{DataAccessError, Error, ErrorClass, Result, ServiceError};
 pub use pdu::{

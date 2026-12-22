@@ -145,14 +145,25 @@ where
         Ok(c)
     }
 
+    /// The calling and called selectors, for tests of what a CR carried.
+    #[cfg(test)]
+    pub(crate) fn tsaps(&self) -> (&[u8], &[u8]) {
+        (&self.src_tsap, &self.dst_tsap)
+    }
+
     async fn send_cr(&mut self, size_code: u8) -> Result<()> {
         let mut b = vec![0u8, TPDU_CR];
         b.extend_from_slice(&0u16.to_be_bytes()); // destRef
         b.extend_from_slice(&self.src_ref.to_be_bytes());
         b.push(0); // class 0, no options
         write_param(&mut b, PARAM_TPDU_SIZE, &[size_code]);
-        write_param(&mut b, PARAM_SRC_TSAP, &self.src_tsap.clone());
-        write_param(&mut b, PARAM_DST_TSAP, &self.dst_tsap.clone());
+        // An empty selector is left out rather than sent empty.
+        if !self.src_tsap.is_empty() {
+            write_param(&mut b, PARAM_SRC_TSAP, &self.src_tsap.clone());
+        }
+        if !self.dst_tsap.is_empty() {
+            write_param(&mut b, PARAM_DST_TSAP, &self.dst_tsap.clone());
+        }
         b[0] = (b.len() - 1) as u8; // LI covers everything after the LI octet
         tpkt::write_packet(&mut self.stream, &b).await
     }

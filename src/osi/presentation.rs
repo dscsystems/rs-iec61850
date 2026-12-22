@@ -148,14 +148,17 @@ pub fn build_cp(calling_psel: &[u8], called_psel: &[u8], acse_data: &[u8]) -> Ve
 }
 
 /// CP proposing the native-mode security context as well as ACSE and MMS.
-pub fn build_cp_e2e(acse_data: &[u8]) -> Vec<u8> {
-    let normal = cons(context_constructed(2), [
-        prim(context_primitive(1), DEFAULT_CALLING_PSEL.to_vec()),
-        prim(context_primitive(2), DEFAULT_CALLED_PSEL.to_vec()),
-        cons(context_constructed(4), [context_entry(CONTEXT_ACSE, &oid_acse()), context_entry(CONTEXT_MMS, &oid_mms()), context_entry(5, &Oid::from([1,0,62351,4,1,2,1]))]),
-        user_data(CONTEXT_ACSE, acse_data),
-    ]);
-    cons(TAG_SET, [mode_selector(), normal]).encode()
+pub fn build_cp_e2e(calling_psel: &[u8], called_psel: &[u8], acse_data: &[u8]) -> Vec<u8> {
+    let mut params = Vec::new();
+    if !calling_psel.is_empty() {
+        params.push(prim(context_primitive(1), calling_psel.to_vec()));
+    }
+    if !called_psel.is_empty() {
+        params.push(prim(context_primitive(2), called_psel.to_vec()));
+    }
+    params.push(cons(context_constructed(4), [context_entry(CONTEXT_ACSE, &oid_acse()), context_entry(CONTEXT_MMS, &oid_mms()), context_entry(5, &Oid::from([1,0,62351,4,1,2,1]))]));
+    params.push(user_data(CONTEXT_ACSE, acse_data));
+    cons(TAG_SET, [mode_selector(), cons(context_constructed(2), params)]).encode()
 }
 pub fn e2e_context(proposed: &[Context]) -> Option<i64> {
     proposed.iter().find(|c| c.id > 0 && c.id % 2 == 1 && c.ber() && c.abstract_syntax.as_ref() == Some(&Oid::from([1,0,62351,4,1,2,1]))).map(|c| c.id)

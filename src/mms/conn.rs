@@ -61,6 +61,26 @@ impl std::fmt::Display for State {
 /// [`Options::request_timeout`] says otherwise.
 pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// The called (remote) ACSE identity a client addresses unless told
+/// otherwise: AP-title 1.1.1.999.1, AE-qualifier 12.
+pub fn default_called_identity() -> AcseIdentity {
+    AcseIdentity {
+        ap_title: Some(crate::asn1::Oid::from([1, 1, 1, 999, 1])),
+        ae_qualifier: Some(12),
+        ..Default::default()
+    }
+}
+
+/// The calling (local) ACSE identity a client claims unless told otherwise:
+/// AP-title 1.1.1.999, AE-qualifier 12.
+pub fn default_calling_identity() -> AcseIdentity {
+    AcseIdentity {
+        ap_title: Some(crate::asn1::Oid::from([1, 1, 1, 999])),
+        ae_qualifier: Some(12),
+        ..Default::default()
+    }
+}
+
 /// Configures an MMS client connection.
 pub struct Options {
     /// When set, the ACSE authentication value sent in the AARQ.
@@ -85,11 +105,32 @@ pub struct Options {
     /// request, nor an ObtainFile, which lasts as long as the server takes
     /// to read the file from this end.
     pub request_timeout: Option<Duration>,
-    /// The ACSE identity to address. Devices that check the called AP-title
-    /// refuse an association that omits it.
-    pub called: AcseIdentity,
-    /// The ACSE identity to claim.
-    pub calling: AcseIdentity,
+    /// The ACSE identity (AP-title, AE-qualifier and invocation IDs) to
+    /// address. `None` sends [`default_called_identity`]; an empty identity
+    /// (`AcseIdentity::default()`) sends none. A value set here must also be
+    /// the one the server responds with, if it names one.
+    ///
+    /// With E2E the identities are mandatory: `None` and empty both stand
+    /// for the AE titles of the E2E configuration.
+    pub called: Option<AcseIdentity>,
+    /// The ACSE identity to claim; `None` and empty as for `called`, with
+    /// [`default_calling_identity`] as the default.
+    pub calling: Option<AcseIdentity>,
+    /// The presentation selector to address, sent in the CP. For this and
+    /// the other selectors, `None` sends the default and an empty vector
+    /// leaves the selector out. The default P-selector is `00 00 00 01`.
+    pub called_psel: Option<Vec<u8>>,
+    /// The presentation selector to claim.
+    pub calling_psel: Option<Vec<u8>>,
+    /// The session selector to address; the default is `00 01`.
+    pub called_ssel: Option<Vec<u8>>,
+    /// The session selector to claim.
+    pub calling_ssel: Option<Vec<u8>>,
+    /// The transport selector (TSAP) to address, sent in the COTP CR; the
+    /// default is `00 01`.
+    pub called_tsel: Option<Vec<u8>>,
+    /// The transport selector to claim.
+    pub calling_tsel: Option<Vec<u8>>,
     /// The application-context-name the AARQ proposes.
     pub application_context: ApplicationContext,
     /// When set, wraps the TCP connection per IEC 62351-3. The default
@@ -102,6 +143,24 @@ pub struct Options {
     pub tls_server_name: Option<String>,
 }
 
+impl Options {
+    /// The calling and called presentation selectors to send.
+    pub(crate) fn p_selectors(&self) -> (&[u8], &[u8]) {
+        (
+            self.calling_psel.as_deref().unwrap_or(presentation::DEFAULT_CALLING_PSEL),
+            self.called_psel.as_deref().unwrap_or(presentation::DEFAULT_CALLED_PSEL),
+        )
+    }
+
+    /// The calling and called session selectors to send.
+    pub(crate) fn s_selectors(&self) -> (&[u8], &[u8]) {
+        (
+            self.calling_ssel.as_deref().unwrap_or(session::DEFAULT_SSEL),
+            self.called_ssel.as_deref().unwrap_or(session::DEFAULT_SSEL),
+        )
+    }
+}
+
 impl std::fmt::Debug for Options {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Options")
@@ -111,6 +170,12 @@ impl std::fmt::Debug for Options {
             .field("request_timeout", &self.request_timeout)
             .field("called", &self.called)
             .field("calling", &self.calling)
+            .field("called_psel", &self.called_psel)
+            .field("calling_psel", &self.calling_psel)
+            .field("called_ssel", &self.called_ssel)
+            .field("calling_ssel", &self.calling_ssel)
+            .field("called_tsel", &self.called_tsel)
+            .field("calling_tsel", &self.calling_tsel)
             .field("application_context", &self.application_context)
             .finish_non_exhaustive()
     }
@@ -127,8 +192,14 @@ impl Default for Options {
             initiate: None,
             connect_timeout: None,
             request_timeout: Some(DEFAULT_REQUEST_TIMEOUT),
-            called: AcseIdentity::default(),
-            calling: AcseIdentity::default(),
+            called: None,
+            calling: None,
+            called_psel: None,
+            calling_psel: None,
+            called_ssel: None,
+            calling_ssel: None,
+            called_tsel: None,
+            calling_tsel: None,
             application_context: ApplicationContext::default(),
             #[cfg(feature = "tls")]
             tls: None,
@@ -451,7 +522,14 @@ impl Conn {
     }
 
     async fn handshake(stream: BoxTransport, opts: Options, #[allow(unused_variables)] tls_peer_certificate: Option<Vec<u8>>) -> Result<Conn> {
-        let mut ct = cotp::Conn::connect(stream, cotp::Options::default()).await?;
+        let mut tsap = cotp::Options::default();
+        if let Some(selector) = &opts.calling_tsel {
+            tsap.src_tsap = selector.clone();
+        }
+        if let Some(selector) = &opts.called_tsel {
+            tsap.dst_tsap = selector.clone();
+        }
+        let mut ct = cotp::Conn::connect(stream, tsap).await?;
 
         let init = opts.initiate.clone().unwrap_or_default();
         #[cfg(feature = "e2e")]
@@ -468,8 +546,8 @@ impl Conn {
         let aarq = acse::aarq_for(
             &encode_initiate_request(&init),
             opts.password.as_deref().unwrap_or(""),
-            &opts.called,
-            &opts.calling,
+            &opts.called.clone().unwrap_or_else(default_called_identity),
+            &opts.calling.clone().unwrap_or_else(default_calling_identity),
             opts.application_context,
         );
         #[cfg(feature = "tls")]
@@ -483,12 +561,10 @@ impl Conn {
             let value = ap.value()?;
             acse::with_authentication(&aarq, true, &ap.mechanism.clone().unwrap_or_else(crate::iec62351::aprofile::mechanism), &value.encode())?
         } else { aarq };
-        let cp = presentation::build_cp(
-            presentation::DEFAULT_CALLING_PSEL,
-            presentation::DEFAULT_CALLED_PSEL,
-            &aarq,
-        );
-        let cpa_user_data = match session::connect_client(&mut ct, &[], &[], &cp).await {
+        let (calling_psel, called_psel) = opts.p_selectors();
+        let cp = presentation::build_cp(calling_psel, called_psel, &aarq);
+        let (calling_ssel, called_ssel) = opts.s_selectors();
+        let cpa_user_data = match session::connect_client(&mut ct, calling_ssel, called_ssel, &cp).await {
             Ok(ud) => ud,
             Err(osi::Error::Refused { reason, user_data }) => {
                 // A refused association: the CPR carries the AARE saying why.
@@ -526,8 +602,12 @@ impl Conn {
                 }
             }
         } else { None };
-        if opts.called.ap_title.as_ref().is_some_and(|id| Some(id) != res.responding.ap_title.as_ref())
-            || opts.called.ae_qualifier.is_some_and(|id| Some(id) != res.responding.ae_qualifier) {
+        // Only an identity the application chose is held against the
+        // response, not the default filled in for it.
+        if opts.called.as_ref().is_some_and(|called| {
+            called.ap_title.as_ref().is_some_and(|id| Some(id) != res.responding.ap_title.as_ref())
+                || called.ae_qualifier.is_some_and(|id| Some(id) != res.responding.ae_qualifier)
+        }) {
             return Err(Error::protocol("responding ACSE identity does not match called identity"));
         }
         let negotiated = parse_initiate_response(&res.user_data)?;
@@ -1028,6 +1108,95 @@ fn handle_unconfirmed(content: &[u8], shared: &Arc<Shared>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct Addressing {
+        tsel: (Vec<u8>, Vec<u8>),
+        ssel: (Vec<u8>, Vec<u8>),
+        psel: (Vec<u8>, Vec<u8>),
+        called: AcseIdentity,
+        calling: AcseIdentity,
+    }
+
+    /// What a client with `opts` puts on the wire when it associates, each
+    /// pair being calling then called.
+    async fn addressing(opts: Options) -> Addressing {
+        let (client, server) = tokio::io::duplex(65536);
+        let server = tokio::spawn(async move {
+            let mut ct = cotp::Conn::accept(server).await.unwrap();
+            let (src, dst) = ct.tsaps();
+            let tsel = (src.to_vec(), dst.to_vec());
+            let res = session::accept_server(&mut ct).await.unwrap();
+            let cp = presentation::parse_cp(&res.user_data).unwrap();
+            let aarq = acse::parse_aarq(&cp.user_data).unwrap();
+            Addressing {
+                tsel,
+                ssel: (res.calling_ssel.unwrap_or_default(), res.called_ssel.unwrap_or_default()),
+                psel: (cp.calling_psel, cp.called_psel),
+                called: aarq.called,
+                calling: aarq.calling,
+            }
+        });
+        // The server hangs up once it has read the request.
+        assert!(Conn::from_stream(Box::new(client), opts).await.is_err());
+        server.await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn an_association_is_addressed_by_default() {
+        let sent = addressing(Options::default()).await;
+        assert_eq!(sent.tsel, (vec![0, 1], vec![0, 1]));
+        assert_eq!(sent.ssel, (vec![0, 1], vec![0, 1]));
+        assert_eq!(sent.psel, (vec![0, 0, 0, 1], vec![0, 0, 0, 1]));
+        assert_eq!(sent.called, default_called_identity());
+        assert_eq!(sent.calling, default_calling_identity());
+    }
+
+    #[tokio::test]
+    async fn addressing_can_be_chosen() {
+        let called = AcseIdentity {
+            ap_title: Some(crate::asn1::Oid::from([1, 3, 9999, 23])),
+            ae_qualifier: Some(23),
+            ..Default::default()
+        };
+        let sent = addressing(Options {
+            called: Some(called.clone()),
+            called_psel: Some(vec![2]),
+            calling_psel: Some(vec![3]),
+            called_ssel: Some(vec![4]),
+            calling_ssel: Some(vec![5]),
+            called_tsel: Some(vec![6]),
+            calling_tsel: Some(vec![7]),
+            ..Default::default()
+        })
+        .await;
+        assert_eq!(sent.psel, (vec![3], vec![2]));
+        assert_eq!(sent.ssel, (vec![5], vec![4]));
+        assert_eq!(sent.tsel, (vec![7], vec![6]));
+        assert_eq!(sent.called, called);
+        assert_eq!(sent.calling, default_calling_identity());
+    }
+
+    #[tokio::test]
+    async fn addressing_can_be_omitted() {
+        let none = Some(Vec::new());
+        let sent = addressing(Options {
+            called: Some(AcseIdentity::default()),
+            calling: Some(AcseIdentity::default()),
+            called_psel: none.clone(),
+            calling_psel: none.clone(),
+            called_ssel: none.clone(),
+            calling_ssel: none.clone(),
+            called_tsel: none.clone(),
+            calling_tsel: none,
+            ..Default::default()
+        })
+        .await;
+        let empty = (Vec::new(), Vec::new());
+        assert_eq!(sent.tsel, empty);
+        assert_eq!(sent.ssel, empty);
+        assert_eq!(sent.psel, empty);
+        assert!(sent.called.is_empty() && sent.calling.is_empty());
+    }
 
     #[test]
     fn state_renders_each_phase() {

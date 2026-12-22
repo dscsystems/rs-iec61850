@@ -29,10 +29,24 @@ pub struct Options {
     /// [`mms::Options::request_timeout`].
     pub request_timeout: Option<Duration>,
     /// The ACSE identity to address; devices that check the called AP-title
-    /// refuse an association that omits it.
-    pub called: mms::AcseIdentity,
+    /// refuse an association whose value is not theirs. See
+    /// [`mms::Options::called`] for `None` and the empty identity.
+    pub called: Option<mms::AcseIdentity>,
     /// The ACSE identity to claim.
-    pub calling: mms::AcseIdentity,
+    pub calling: Option<mms::AcseIdentity>,
+    /// The presentation selector to address; see [`mms::Options::called_psel`]
+    /// for `None` and the empty selector, which apply to all six.
+    pub called_psel: Option<Vec<u8>>,
+    /// The presentation selector to claim.
+    pub calling_psel: Option<Vec<u8>>,
+    /// The session selector to address.
+    pub called_ssel: Option<Vec<u8>>,
+    /// The session selector to claim.
+    pub calling_ssel: Option<Vec<u8>>,
+    /// The transport selector to address.
+    pub called_tsel: Option<Vec<u8>>,
+    /// The transport selector to claim.
+    pub calling_tsel: Option<Vec<u8>>,
     /// Overrides the proposed MMS association parameters.
     pub initiate: Option<mms::InitiateRequest>,
     /// The ACSE application context to propose: the plain MMS one by
@@ -57,8 +71,14 @@ impl Default for Options {
             e2e: None,
             timeout: None,
             request_timeout: Some(mms::DEFAULT_REQUEST_TIMEOUT),
-            called: mms::AcseIdentity::default(),
-            calling: mms::AcseIdentity::default(),
+            called: None,
+            calling: None,
+            called_psel: None,
+            calling_psel: None,
+            called_ssel: None,
+            calling_ssel: None,
+            called_tsel: None,
+            calling_tsel: None,
             initiate: None,
             application_context: mms::ApplicationContext::default(),
             #[cfg(feature = "tls")]
@@ -107,14 +127,41 @@ impl Options {
     /// Sets the ACSE identity to address.
     #[must_use]
     pub fn with_called(mut self, id: mms::AcseIdentity) -> Options {
-        self.called = id;
+        self.called = Some(id);
         self
     }
 
     /// Sets the ACSE identity to claim.
     #[must_use]
     pub fn with_calling(mut self, id: mms::AcseIdentity) -> Options {
-        self.calling = id;
+        self.calling = Some(id);
+        self
+    }
+
+    /// Sets the called and calling presentation selectors. `None` keeps the
+    /// default; an empty vector omits the selector.
+    #[must_use]
+    pub fn with_p_selectors(mut self, called: Option<Vec<u8>>, calling: Option<Vec<u8>>) -> Options {
+        self.called_psel = called;
+        self.calling_psel = calling;
+        self
+    }
+
+    /// Sets the called and calling session selectors, as
+    /// [`Options::with_p_selectors`] does.
+    #[must_use]
+    pub fn with_s_selectors(mut self, called: Option<Vec<u8>>, calling: Option<Vec<u8>>) -> Options {
+        self.called_ssel = called;
+        self.calling_ssel = calling;
+        self
+    }
+
+    /// Sets the called and calling transport selectors (TSAPs), as
+    /// [`Options::with_p_selectors`] does.
+    #[must_use]
+    pub fn with_t_selectors(mut self, called: Option<Vec<u8>>, calling: Option<Vec<u8>>) -> Options {
+        self.called_tsel = called;
+        self.calling_tsel = calling;
         self
     }
 
@@ -165,6 +212,12 @@ impl Options {
             request_timeout: self.request_timeout,
             called: self.called,
             calling: self.calling,
+            called_psel: self.called_psel,
+            calling_psel: self.calling_psel,
+            called_ssel: self.called_ssel,
+            calling_ssel: self.calling_ssel,
+            called_tsel: self.called_tsel,
+            calling_tsel: self.calling_tsel,
             application_context: self.application_context,
             #[cfg(feature = "tls")]
             tls: self.tls,

@@ -1,6 +1,6 @@
 # Go implementation comparison
 
-Reference: the local `go-iec61850` checkout at `90d2c29` (21 December 2026). This is a feature-level comparison, not a claim of IEC conformance or a
+Reference: the local `go-iec61850` checkout at `1685d9c` (22 December 2026). This is a feature-level comparison, not a claim of IEC conformance or a
 complete public-symbol equivalence audit. Rust's existing ACSI, process-bus,
 SCL and group-security implementations already cover most of the Go library.
 
@@ -173,6 +173,23 @@ Brought over from Go's `9a9ea98` and `4378a21` (21 December 2026):
 
 Go's `5a9f1e2`, enabling a BRCB whose `ResvTms` write is refused as mistyped,
 matches what Rust already did (see below).
+
+## Follow-up against Go `1685d9c`
+
+Brought over from Go's `aae0c25` and `c2f0d1e`:
+
+- The client's presentation, session and transport selectors are
+  configurable, and an empty one is left out.
+- A plain association sends default ACSE identities and a default session
+  selector unless told otherwise; see
+  [association addressing](api.md#association-addressing-ap-title-ae-qualifier-selectors).
+  This changes the bytes on the wire for existing applications.
+- E2E associations use the same selectors.
+
+`Options::called` and `Options::calling` are now `Option<AcseIdentity>`, so
+code that assigns the fields directly must wrap the value in `Some`. The
+`with_called` and `with_calling` builders are unchanged.
+`osi::presentation::build_cp_e2e` takes the two presentation selectors.
 
 ## Security events and terminal tools
 
